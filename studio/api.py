@@ -19,7 +19,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .jobs import Jobs
 from .plans import PRESETS, catalog, guide_png, instruction
-from .provider import SessionModel, app_root, model_status
+from .provider import VENDORS, SessionModel, app_root, model_status
 from .store import MAX_BYTES, Store
 
 
@@ -76,7 +76,7 @@ def create_app(data=None, web=None):
     @app.exception_handler(RequestValidationError)
     async def validation(request, exc):
         if request.url.path == "/api/config/model":
-            return JSONResponse({"detail": "请填写百炼 API Key 并选择支持的型号。"}, status_code=422)
+            return JSONResponse({"detail": "请填写所选服务商的 API Key，并选择该服务商支持的图像型号。"}, status_code=422)
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(KeyError)
@@ -96,14 +96,17 @@ def create_app(data=None, web=None):
 
     @app.get("/api/config")
     def config():
-        source, name = model_status(app.state.jobs.session_model)
+        session = app.state.jobs.session_model
+        source, name = model_status(session)
+        vendor = session.vendor if source == "session" else os.getenv("POV_IMAGE_PROVIDER", "qwen")
         return {"service":"pov-shift-studio", "presets":catalog(), "provider":name,
-                "model_source":source, "max_mb":16}
+                "model_source":source, "cloud_vendor": vendor if source in {"session","environment"} else None,
+                "vendors":VENDORS, "max_mb":16}
 
     @app.put("/api/config/model")
     async def configure_model(settings: SessionModel):
-        if model_status()[0]:
-            raise HTTPException(409, "工作室已由环境变量或团队适配器配置。")
+        if model_status()[0] == "adapter":
+            raise HTTPException(409, "工作室当前使用团队适配器。")
         key = settings.api_key.get_secret_value()
         if not (1 <= len(key) <= 512 and key.isascii() and key.isprintable() and not any(c.isspace() for c in key)):
             raise HTTPException(422, "API Key 必须是完整的一行，请检查空格或换行。")

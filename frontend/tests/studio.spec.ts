@@ -26,8 +26,14 @@ test("model settings fit a short viewport and apply a session key to the local s
 
     await page.getByRole("button", { name: "配置模型", exact: true }).click();
     await expect(panel.getByRole("button", { name: "应用配置" })).toBeDisabled();
-    await panel.getByLabel("图像模型").selectOption("qwen-image-2.0-pro");
-    const key = panel.getByLabel("百炼 API Key", { exact: true });
+    const provider = panel.getByLabel("服务商");
+    await panel.getByLabel("百炼 API Key（北京）", { exact: true }).fill("qwen-fixture");
+    await provider.selectOption("openai");
+    await expect(panel.getByLabel("图像模型")).toHaveValue("gpt-image-2");
+    await expect(panel.getByLabel("OpenAI API Key", { exact: true })).toHaveValue("");
+    await provider.selectOption("gemini");
+    await panel.getByLabel("图像模型").selectOption("gemini-3-pro-image");
+    const key = panel.getByLabel("Gemini API Key", { exact: true });
     await expect(key).toHaveAttribute("type", "password");
     await key.fill("fixture invalid");
     await panel.getByRole("button", { name: "应用配置" }).click();
@@ -38,7 +44,7 @@ test("model settings fit a short viewport and apply a session key to the local s
     await page.reload();
     await page.setViewportSize({ width: 1366, height: 768 });
     await page.getByRole("button", { name: "模型已配置", exact: true }).click();
-    await expect(panel).toContainText("当前已启用 qwen-image-2.0-pro");
+    await expect(panel).toContainText("当前已启用 gemini-3-pro-image");
     await expect(key).toHaveValue("");
     await panel.getByRole("button", { name: "清除本次密钥" }).click();
     await expect(status).toBeVisible();

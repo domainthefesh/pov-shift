@@ -36,6 +36,8 @@ export default function App() {
     presets: [],
     provider: null,
     model_source: null,
+    cloud_vendor: null,
+    vendors: {},
     max_mb: 16,
   });
   const [shots, setShots] = useState<Shot[]>([]),
@@ -258,7 +260,7 @@ export default function App() {
           applied={(next) => {
             setConfig(next);
             setSettingsOpen(false);
-            setNotice(next.provider ? "已启用 " + next.provider : "已清除本次密钥");
+            setNotice(next.provider ? "当前使用 " + next.provider : "已清除本次密钥");
           }}
         />
       )}

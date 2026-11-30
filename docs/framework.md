@@ -26,7 +26,9 @@ cd ..
 
 ## 连接真实图像模型
 
-在工作台右上角点击 **模型待配置**，选择图像模型，将阿里云百炼**华北 2（北京）**地域的 API Key 粘贴到密钥栏，点击 **应用配置**。页面会显示 **模型已配置**。保存配置只更新本地服务，首次点击 **生成新视角** 才会向模型发送请求。不同地域的密钥和接口需配套使用。[如何获取百炼 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)
+在工作台右上角点击 **模型待配置**，依次选择 **服务商** 和 **图像模型**，填写该服务商的 API Key，再点击 **应用配置**。阿里云百炼入口需要华北 2（北京）的密钥。OpenAI 使用平台 API Key，Google Gemini 使用 Google AI Studio 的 Gemini API Key。窗口内的“获取密钥”随服务商切换。保存配置只更新本地服务，首次点击 **生成新视角** 才会向所选服务发送请求。
+
+三种服务均接收相同的有序输入。机位引导先发参考图、再发原图，并附上完整编辑指令。普通直接提示只传原图和文本。当用户指定自定义机位图时，对照也包含该参考图。[千问图像编辑](https://help.aliyun.com/zh/model-studio/qwen-image-edit-api) · [OpenAI 图像编辑](https://developers.openai.com/api/docs/guides/image-generation) · [Gemini 图像编辑](https://ai.google.dev/gemini-api/docs/image-generation)
 
 通过窗口输入的密钥仅在本地服务本次运行期间有效。刷新或关闭网页后可重新打开并继续使用。再次打开模型设置可以更换或清除密钥。退出工作室服务后需要重新填写。希望每次启动都自动配置时，可使用下方的环境变量或团队适配器。
 
@@ -41,7 +43,7 @@ cd ..
 
 reference_kind 可为 preset、custom 或 none。自定义参考生效时 preset 为 None。适配器需把 prompt 和收到的参考图实际用于模型调用。适配器独立进程执行，同一服务最多并行两项，支持取消与超时，服务中断后的任务会标记为可重试。提供给团队的 SDK 和权重由适配器维护。使用额外 Python 依赖时先在虚拟环境联调，发布便携版时再加入打包脚本。
 
-**通过环境变量配置千问。** 在启动服务前设置 `DASHSCOPE_API_KEY`。默认使用北京地域的 `qwen-image-2.0`，可用 `POV_IMAGE_MODEL` 和 `POV_IMAGE_ENDPOINT` 指定型号及完整请求地址。团队适配器优先，其次是启动环境中的配置。两种情况都会在设置窗口显示当前配置来源。云端计费由账号承担，本地取消任务后服务商可能仍在处理请求。[百炼官方接口文档](https://help.aliyun.com/zh/model-studio/qwen-image-edit-api)
+**通过环境变量配置默认服务。** `POV_IMAGE_PROVIDER` 可设为 `qwen`（默认）、`openai` 或 `gemini`，分别使用 `DASHSCOPE_API_KEY`、`OPENAI_API_KEY` 或 `GEMINI_API_KEY`。可通过 `POV_IMAGE_MODEL` 指定对应的图像编辑型号。千问环境配置还支持用 `POV_IMAGE_ENDPOINT` 指定完整请求地址。工作室优先使用团队适配器，其次是本次窗口配置，再其次是启动环境。清除本次密钥会恢复启动配置。云端费用由所选服务商按账号计收。
 
 没有模型配置时，仍可上传、预览指令、保存方案、查看历史、评估已有输出。状态“模型已配置”表示后端读到了适配器或密钥；连接错误或额度问题由实际调用返回。
 

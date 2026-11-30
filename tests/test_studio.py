@@ -1,3 +1,4 @@
+import base64
 import os
 import tempfile
 import time
@@ -25,7 +26,7 @@ class StudioTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.adapter = self.root / "model.py"
-        self.env = patch.dict(os.environ, {"DASHSCOPE_API_KEY":"","POV_STUDIO_ADAPTER":str(self.adapter)})
+        self.env = patch.dict(os.environ, {"DASHSCOPE_API_KEY":"","POV_IMAGE_PROVIDER":"qwen","POV_IMAGE_MODEL":"","POV_STUDIO_ADAPTER":str(self.adapter)})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.client = TestClient(create_app(self.root/"db"))
@@ -101,6 +102,53 @@ class StudioTests(unittest.TestCase):
         self.assertIsNone(self.client.get("/api/config").json()["provider"])
         with TestClient(create_app(self.root/"db")) as reopened:
             self.assertIsNone(reopened.get("/api/config").json()["provider"])
+
+    def test_multiple_editing_protocols(self):
+        from studio.provider import SessionModel, jpeg_bytes
+        source = Image.new("RGB", (36, 32), "blue")
+        guide = Image.new("RGB", (24, 16), "red")
+        encoded = base64.b64encode(png("green")).decode()
+        for vendor, model in (("openai", "gpt-image-2"), ("gemini", "gemini-3.1-flash-image")):
+            settings = {"vendor": vendor, "model": model, "api_key": "fixture-token"}
+            self.assertEqual(self.client.put("/api/config/model", json=settings).json()["cloud_vendor"], vendor)
+            with patch.dict(os.environ, SessionModel(**settings).worker_env()), patch("studio.provider.httpx.Client") as factory:
+                http = factory.return_value.__enter__.return_value
+                reply = http.post.return_value
+                reply.is_success = True
+                reply.json.return_value = ({"data": [{"b64_json": encoded}]} if vendor == "openai" else
+                    {"steps": [{"type": "model_thought", "content": []},
+                               {"type": "model_output", "content": [{"type": "image", "data": encoded}]}]})
+                for ref in (guide, None):
+                    output = cloud_edit(source, ref, "调整机位")
+                    self.assertEqual(output.size, (48, 32))
+                    args = http.post.call_args.kwargs
+                    expected = ([jpeg_bytes(guide)] if ref is not None else []) + [jpeg_bytes(source)]
+                    if vendor == "openai":
+                        self.assertEqual(http.post.call_args.args[0], "https://api.openai.com/v1/images/edits")
+                        self.assertEqual(args["headers"]["Authorization"], "Bearer fixture-token")
+                        self.assertEqual(args["data"]["prompt"], "调整机位")
+                        self.assertEqual([value[1] for field, value in args["files"] if field == "image[]"], expected)
+                    else:
+                        self.assertEqual(http.post.call_args.args[0], "https://generativelanguage.googleapis.com/v1beta/interactions")
+                        self.assertEqual(args["headers"]["x-goog-api-key"], "fixture-token")
+                        inputs = args["json"]["input"]
+                        self.assertEqual(inputs[-1], {"type": "text", "text": "调整机位"})
+                        self.assertEqual([base64.b64decode(i["data"]) for i in inputs[:-1]], expected)
+                reply.json.return_value = {}
+                with self.assertRaisesRegex(ValueError, "没有返回结果图"):
+                    cloud_edit(source, None, "调整机位")
+
+        invalid = self.client.put("/api/config/model", json={**settings, "vendor": "openai"})
+        self.assertEqual(invalid.status_code, 422)
+        self.assertNotIn("fixture-token", invalid.text)
+
+    def test_session_switches_away_from_environment_and_restores_it(self):
+        with patch.dict(os.environ, {"DASHSCOPE_API_KEY": "fixture-env"}):
+            saved = self.client.put("/api/config/model", json={
+                "vendor": "gemini", "model": "gemini-3-pro-image", "api_key": "fixture-session"})
+            self.assertEqual(saved.json()["cloud_vendor"], "gemini")
+            restored = self.client.delete("/api/config/model").json()
+            self.assertEqual((restored["model_source"], restored["cloud_vendor"]), ("environment", "qwen"))
 
     def test_external_configuration_takes_priority(self):
         with patch.dict(os.environ, {"DASHSCOPE_API_KEY": "test-env"}):

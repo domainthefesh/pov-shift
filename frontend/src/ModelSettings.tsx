@@ -14,11 +14,13 @@ type Props = {
 export function ModelSettings({ config, connected, checking, retry, close, applied }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [key, setKey] = useState("");
-  const [model, setModel] = useState(config.model_source === "session" ? config.provider! : "qwen-image-2.0");
+  const [vendorId, setVendorId] = useState(config.cloud_vendor ?? "qwen");
+  const vendor = config.vendors[vendorId];
+  const [model, setModel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const managed = config.model_source === "adapter" || config.model_source === "environment";
-  const editable = connected && !checking && !managed;
+  const managed = config.model_source === "adapter";
+  const editable = connected && !checking && !managed && Boolean(vendor);
 
   useEffect(() => {
     const node = dialog.current!;
@@ -33,15 +35,27 @@ export function ModelSettings({ config, connected, checking, retry, close, appli
   }, []);
 
   useEffect(() => {
-    if (config.model_source === "session" && config.provider) setModel(config.provider);
-  }, [config.model_source, config.provider]);
+    const id = config.cloud_vendor ?? "qwen";
+    const models = config.vendors[id]?.models ?? [];
+    setVendorId(id);
+    setModel(config.provider && models.includes(config.provider) ? config.provider : models[0] ?? "");
+    setKey("");
+    setError("");
+  }, [config]);
+
+  function chooseVendor(id: string) {
+    setVendorId(id);
+    setModel(config.vendors[id].models[0]);
+    setKey("");
+    setError("");
+  }
 
   async function update(clear: boolean) {
     setBusy(true);
     setError("");
     try {
       const next = await api<Config>("/config/model", clear ? "DELETE" : "PUT",
-        clear ? undefined : { api_key: key.trim(), model });
+        clear ? undefined : { api_key: key.trim(), vendor: vendorId, model });
       applied(next);
     } catch (e) {
       setError(errorText(e));
@@ -68,37 +82,36 @@ export function ModelSettings({ config, connected, checking, retry, close, appli
         ) : managed ? (
           <>
             <h3>{config.provider}</h3>
-            <p>{config.model_source === "adapter"
-              ? "工作室正在使用团队适配器。生成时，适配器会收到原图、文字指令和选定的机位参考。"
-              : "模型和密钥由启动工作室时的环境变量提供。修改环境变量后，请重新启动工作室。"}
-            </p>
+            <p>工作室正在使用团队适配器。生成时，适配器会收到原图、文字指令和选定的机位参考。</p>
           </>
-        ) : (
+        ) : vendor && (
           <>
-            <div className="model-intro">
-              <h3>阿里云百炼</h3>
-              <p>使用北京地域的 API Key 编辑图像。点击生成时，工作室会把图片和指令发给千问。</p>
+            <div className="model-field">
+              <label htmlFor="image-vendor">服务商</label>
+              <select id="image-vendor" value={vendorId} disabled={busy} onChange={(e) => chooseVendor(e.target.value)}>
+                {Object.entries(config.vendors).map(([id, item]) => <option key={id} value={id}>{item.name}</option>)}
+              </select>
             </div>
             <div className="model-field">
               <label htmlFor="image-model">图像模型</label>
               <select id="image-model" value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
-                <option value="qwen-image-2.0">qwen-image-2.0</option>
-                <option value="qwen-image-2.0-pro">qwen-image-2.0-pro</option>
+                {vendor.models.map((id) => <option key={id} value={id}>{id}</option>)}
               </select>
             </div>
             <div className="model-field">
               <div className="key-label">
-                <label htmlFor="model-key">百炼 API Key</label>
-                <a href="https://help.aliyun.com/zh/model-studio/get-api-key" target="_blank" rel="noreferrer">
+                <label htmlFor="model-key">{vendor.key_label}</label>
+                <a href={vendor.keys_url} target="_blank" rel="noreferrer">
                   获取密钥 <ExternalLink size={13} />
                 </a>
               </div>
               <input id="model-key" type="password" autoComplete="off" spellCheck={false} maxLength={512}
-                placeholder={config.model_source === "session" ? "输入密钥以更新配置" : "粘贴北京地域的密钥"}
+                placeholder="粘贴所选服务商的密钥"
                 value={key} disabled={busy} onChange={(e) => setKey(e.target.value)}
                 aria-describedby="key-lifetime" required />
-              <p id="key-lifetime">密钥保存在本地服务内存中。刷新网页可继续使用，退出工作室服务后会清除。</p>
+              <p id="key-lifetime">点击生成时，图片和文字将发往{vendor.name}。本次填写的密钥保存在本地服务内存中，退出服务后清除。</p>
             </div>
+            {config.model_source === "environment" && <p>当前由环境变量启用 {config.provider}。应用配置后，本次运行将使用所选模型。</p>}
             {config.model_source === "session" && (
               <div className="session-info">
                 <p>当前已启用 <strong>{config.provider}</strong></p>

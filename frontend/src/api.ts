@@ -7,7 +7,15 @@ export type Asset = {
   url: string;
 };
 export type Preset = { id: Camera; name: string; description: string };
+export type Vendor = {
+  name: string;
+  models: string[];
+  keys_url: string;
+  key_label: string;
+};
 export type Config = {
+  vendors: Record<string, Vendor>;
+  cloud_vendor: string | null;
   presets: Preset[];
   provider: string | null;
   model_source: "adapter" | "environment" | "session" | null;
