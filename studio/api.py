@@ -1,0 +1,214 @@
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+import sys
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .jobs import Jobs
+from .plans import PRESETS, catalog, guide_png, instruction
+from .provider import SessionModel, app_root, model_status
+from .store import MAX_BYTES, Store
+
+
+class Plan(BaseModel):
+    preset: Literal["right", "left", "first"] = "right"
+    note: str = Field(default="", max_length=800)
+    reference: str | None = None
+
+
+class NewShot(Plan):
+    source: str
+
+
+class Imported(NewShot):
+    direct: str
+    guided: str
+
+
+class Assessment(BaseModel):
+    baseline: str
+    verdict: Literal["待判断","引导更符合","直接提示更符合","接近","无法判断"]
+    note: str = Field(max_length=1600)
+    points: dict[str, dict[str, tuple[float, float]]] = Field(default_factory=dict)
+
+
+def create_app(data=None, web=None):
+    local = app_root()
+    if local.name == "dist" and (local.parent/"frontend"/"package.json").is_file():
+        local = local.parent
+    root = Path(data or os.getenv("POV_STUDIO_DATA") or local/".studio-data").resolve()
+    resources = Path(getattr(sys, "_MEIPASS", app_root()))
+    webroot = Path(web or resources/"frontend"/"dist")
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.store = Store(root)
+        jobs = app.state.jobs = Jobs(app.state.store)
+        yield
+        await asyncio.gather(*(jobs.cancel(key) for key in list(jobs.tasks)))
+
+    app = FastAPI(title="POV Shift Studio", version="1.0", lifespan=lifespan, docs_url="/api/docs")
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost","127.0.0.1","testserver","[::1]"])
+
+    @app.middleware("http")
+    async def local_writes(request, call_next):
+        if request.method not in {"GET","HEAD","OPTIONS"} and request.headers.get("origin"):
+            origin = urlsplit(request.headers["origin"])
+            if (origin.hostname not in {"127.0.0.1","localhost","::1"} or
+                (request.url.path == "/api/config/model" and
+                 (origin.scheme, origin.netloc) != (request.url.scheme, request.url.netloc))):
+                return JSONResponse({"detail":"仅接受本机工作室提交。"}, status_code=403)
+        return await call_next(request)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation(request, exc):
+        if request.url.path == "/api/config/model":
+            return JSONResponse({"detail": "请填写百炼 API Key 并选择支持的型号。"}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
+    @app.exception_handler(KeyError)
+    async def missing(_, exc):
+        return JSONResponse({"detail":str(exc.args[0])}, status_code=404)
+
+    @app.exception_handler(ValueError)
+    async def invalid(_, exc):
+        return JSONResponse({"detail":str(exc)}, status_code=422)
+
+    def store():
+        return app.state.store
+
+    def view(shot):
+        return {**shot, "source_name":store().asset(shot["source"])["name"],
+                "review":json.loads(shot["review"]) if shot["review"] else None}
+
+    @app.get("/api/config")
+    def config():
+        source, name = model_status(app.state.jobs.session_model)
+        return {"service":"pov-shift-studio", "presets":catalog(), "provider":name,
+                "model_source":source, "max_mb":16}
+
+    @app.put("/api/config/model")
+    async def configure_model(settings: SessionModel):
+        if model_status()[0]:
+            raise HTTPException(409, "工作室已由环境变量或团队适配器配置。")
+        key = settings.api_key.get_secret_value()
+        if not (1 <= len(key) <= 512 and key.isascii() and key.isprintable() and not any(c.isspace() for c in key)):
+            raise HTTPException(422, "API Key 必须是完整的一行，请检查空格或换行。")
+        app.state.jobs.session_model = settings
+        return config()
+
+    @app.delete("/api/config/model")
+    async def clear_model():
+        app.state.jobs.session_model = None
+        return config()
+
+    @app.get("/api/presets/{key}/guide.png")
+    def preset_guide(key: str):
+        if key not in PRESETS:
+            raise HTTPException(404)
+        return Response(guide_png(key), media_type="image/png")
+
+    @app.post("/api/assets", status_code=201)
+    async def upload(file: UploadFile = File(...)):
+        try:
+            data = await file.read(MAX_BYTES+1)
+            return await run_in_threadpool(store().save_bytes, data, file.filename or "原图")
+        except (OSError, UnidentifiedImageError, Image.DecompressionBombError):
+            raise HTTPException(422, "无法解码图片，请使用 JPG、PNG 或 WebP。")
+        finally:
+            await file.close()
+
+    @app.get("/api/assets/{key}")
+    def asset(key: str, download: bool = False):
+        item = store().asset(key)
+        name = Path(item["name"]).stem + ".png"
+        return FileResponse(store().path(key), media_type="image/png", filename=name if download else None)
+
+    @app.post("/api/plan")
+    def plan(p: Plan):
+        if p.reference:
+            store().asset(p.reference)
+        return {"prompt":instruction(p.preset,p.note,bool(p.reference))}
+
+    @app.post("/api/shots", status_code=201)
+    def make(p: NewShot):
+        prompt = instruction(p.preset, p.note, bool(p.reference))
+        return view(store().create(p.source,p.reference,p.preset,p.note,prompt))
+
+    @app.get("/api/shots")
+    def listing():
+        with store().connect() as db:
+            rows = db.execute("""SELECT shots.*, assets.name AS source_name FROM shots
+                                JOIN assets ON assets.id=shots.source ORDER BY shots.created DESC""").fetchall()
+        return [{**dict(row),"review":json.loads(row["review"]) if row["review"] else None} for row in rows]
+
+    @app.get("/api/shots/{key}")
+    def get_shot(key: str):
+        return view(store().shot(key))
+
+    @app.post("/api/shots/{key}/generate", status_code=202)
+    async def generate(key: str):
+        store().shot(key)
+        if not model_status(app.state.jobs.session_model)[0]:
+            raise HTTPException(503, "模型待连接，当前方案可以保存和查看。")
+        app.state.jobs.start(key)
+        return view(store().shot(key))
+
+    @app.post("/api/shots/{key}/cancel")
+    async def cancel(key: str):
+        store().shot(key)
+        await app.state.jobs.cancel(key)
+        return view(store().shot(key))
+
+    @app.post("/api/shots/{key}/baseline", status_code=202)
+    async def baseline(key: str):
+        parent = store().shot(key)
+        if parent["method"] != "guided" or parent["state"] != "succeeded":
+            raise HTTPException(409, "请先完成引导生成。")
+        if not model_status(app.state.jobs.session_model)[0]:
+            raise HTTPException(503, "模型待连接。")
+        with store().connect() as db:
+            existing = db.execute("SELECT id FROM shots WHERE parent=? ORDER BY created DESC LIMIT 1",(key,)).fetchone()
+        if existing:
+            shot = store().shot(existing["id"])
+            if shot["state"] in {"failed","cancelled","draft"}:
+                app.state.jobs.start(shot["id"])
+            return view(store().shot(shot["id"]))
+        prompt = instruction(parent["preset"],parent["note"],bool(parent["reference"]),"direct")
+        shot = store().create(parent["source"],parent["reference"],parent["preset"],parent["note"],prompt,"direct",key)
+        app.state.jobs.start(shot["id"])
+        return view(store().shot(shot["id"]))
+
+    @app.post("/api/comparisons/import", status_code=201)
+    def imported(p: Imported):
+        return view(store().import_pair(p.source,p.preset,p.note,p.guided,p.direct))
+
+    @app.put("/api/shots/{key}/review")
+    def review(key: str, body: Assessment):
+        baseline = store().shot(body.baseline)
+        if baseline["parent"] != key or baseline["state"] != "succeeded":
+            raise HTTPException(409, "对照结果与本次镜头不匹配。")
+        for role, marks in body.points.items():
+            if role not in {"source","guided","direct"} or any(
+                k not in {"near","far"} or not all(0 <= v <= 1 for v in xy) for k,xy in marks.items()):
+                raise HTTPException(422, "标记坐标无效。")
+        with store().connect() as db:
+            db.execute("UPDATE shots SET review=? WHERE id=?", (body.model_dump_json(),key))
+        return view(store().shot(key))
+
+    if webroot.is_dir():
+        app.mount("/", StaticFiles(directory=webroot,html=True), name="studio")
+    return app

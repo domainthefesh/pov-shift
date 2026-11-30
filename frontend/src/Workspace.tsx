@@ -1,0 +1,569 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ImagePlus,
+  Upload,
+  Frame,
+  SlidersHorizontal,
+  ChevronsLeftRight,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Save,
+  Focus,
+  ArrowUpRight,
+  LoaderCircle,
+  Repeat2,
+  Maximize2,
+  FileImage,
+  X,
+} from "lucide-react";
+import {
+  api,
+  busy,
+  img,
+  errorText,
+  states,
+  upload,
+  type Asset,
+  type Camera,
+  type Config,
+  type Shot,
+} from "./api";
+
+type Props = {
+  config: Config;
+  shots: Shot[];
+  ready: boolean;
+  open: { shot: Shot | null; version: number };
+  refresh: () => Promise<Shot[]>;
+  notify: (msg: string) => void;
+  onReview: (id: string) => void;
+  onConfigure: () => void;
+};
+export function FilePick({
+  label,
+  onFile,
+  small = false,
+  disabled = false,
+}: {
+  label: string;
+  onFile: (f: File) => void;
+  small?: boolean;
+  disabled?: boolean;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <input
+        aria-label={label}
+        ref={input}
+        className="file-input"
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        disabled={disabled}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onFile(f);
+          e.target.value = "";
+        }}
+      />
+      <button
+        type="button"
+        className={small ? "subtle" : "pick"}
+        disabled={disabled}
+        onClick={() => input.current?.click()}
+      >
+        <Upload size={15} />
+        {label}
+      </button>
+    </>
+  );
+}
+export function Workspace({
+  config,
+  shots,
+  ready,
+  open,
+  refresh,
+  notify,
+  onReview,
+  onConfigure,
+}: Props) {
+  const [source, setSource] = useState<{ id: string; name: string } | null>(
+    null,
+  );
+  const [reference, setRef] = useState<{ id: string; name: string } | null>(
+      null,
+    ),
+    [custom, setCustom] = useState(false);
+  const [preset, setPreset] = useState<Camera>("right"),
+    [note, setNote] = useState(""),
+    [id, setId] = useState("");
+  const [view, setView] = useState<"source" | "result" | "compare">("source"),
+    [split, setSplit] = useState(50);
+  const [working, setWorking] = useState(false),
+    [drag, setDrag] = useState(false),
+    [prompt, setPrompt] = useState(""),
+    [details, setDetails] = useState(false);
+  const [large, setLarge] = useState(false);
+  const active = shots.find((s) => s.id === id);
+  const locked = working || busy(active);
+  const hydrate = (s: Shot | null) => {
+    setSource(s ? { id: s.source, name: s.source_name } : null);
+    setRef(s?.reference ? { id: s.reference, name: "已保存的机位图" } : null);
+    setCustom(!!s?.reference);
+    setPreset(s?.preset ?? "right");
+    setNote(s?.note ?? "");
+    setId(s?.id ?? "");
+    setView(s?.result ? "result" : "source");
+    setDetails(false);
+    setLarge(false);
+  };
+  useEffect(() => {
+    if (open.version) hydrate(open.shot);
+  }, [open.version]);
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!ready || restored.current) return;
+    restored.current = true;
+    const saved = localStorage.getItem("pov.active");
+    const s = shots.find((x) => x.id === saved);
+    if (s && !open.version) hydrate(s);
+  }, [ready, shots, open.version]);
+  useEffect(() => {
+    if (ready && restored.current && id) localStorage.setItem("pov.active", id);
+  }, [ready, id]);
+  useEffect(() => {
+    if (active?.state === "succeeded") setView("result");
+  }, [active?.id, active?.state]);
+  useEffect(() => {
+    let dead = false;
+    const t = setTimeout(() => {
+      api<{ prompt: string }>("/plan", "POST", {
+        preset,
+        note,
+        reference: custom ? reference?.id : null,
+      })
+        .then((x) => {
+          if (!dead) setPrompt(x.prompt);
+        })
+        .catch(() => {
+          if (!dead) setPrompt("暂时无法读取模型指令。");
+        });
+    }, 150);
+    return () => {
+      dead = true;
+      clearTimeout(t);
+    };
+  }, [preset, note, custom, reference?.id]);
+  useEffect(() => {
+    if (!large) return;
+    const fn = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLarge(false);
+    };
+    window.addEventListener("keydown", fn);
+    return () => window.removeEventListener("keydown", fn);
+  }, [large]);
+  const dirty = () => {
+    setId("");
+    localStorage.removeItem("pov.active");
+    setView("source");
+  };
+  async function loadFile(file: File, role: "source" | "ref") {
+    if (locked) return;
+    setWorking(true);
+    try {
+      const a: Asset = await upload(file);
+      dirty();
+      if (role === "source") setSource(a);
+      else setRef(a);
+    } catch (e) {
+      notify(errorText(e));
+    } finally {
+      setWorking(false);
+    }
+  }
+  const canSave = source && (!custom || reference) && !locked;
+  async function submit(generate: boolean) {
+    if (!canSave || !source) return;
+    setWorking(true);
+    try {
+      let shot = active;
+      if (
+        !shot ||
+        (!["draft", "failed", "cancelled"].includes(shot.state) && generate)
+      ) {
+        shot = await api<Shot>("/shots", "POST", {
+          source: source.id,
+          reference: custom ? reference?.id : null,
+          preset,
+          note,
+        });
+        setId(shot.id);
+      }
+      if (generate) {
+        await api("/shots/" + shot.id + "/generate", "POST");
+        setView("result");
+      } else notify("镜头方案已保存，可在镜头记录中打开。");
+    } catch (e) {
+      notify(errorText(e));
+    } finally {
+      try {
+        await refresh();
+      } catch (e) {
+        notify(errorText(e));
+      }
+      setWorking(false);
+    }
+  }
+  const presetTitle = custom
+    ? "自定义机位"
+    : (config.presets.find((p) => p.id === preset)?.name ?? "右肩后方");
+  const fullScreen = (mode: boolean) => {
+    setLarge(mode);
+  };
+  function display() {
+    if (!source) return null;
+    if (view === "compare" && active?.result)
+      return (
+        <div className="wipe">
+          <img src={img(active.result)} alt="生成结果" />
+          <div style={{ clipPath: "inset(0 " + (100 - split) + "% 0 0)" }}>
+            <img src={img(source.id)} alt="原图对照" />
+          </div>
+          <i style={{ left: split + "%" }} />
+          <input
+            aria-label="原图结果对照分界"
+            type="range"
+            min="0"
+            max="100"
+            value={split}
+            onChange={(e) => setSplit(+e.target.value)}
+          />
+        </div>
+      );
+    if (view === "result" && !active?.result)
+      return (
+        <div className="center">
+          <LoaderCircle className={busy(active) ? "spin" : ""} />
+          <strong>
+            {busy(active)
+              ? "模型正在生成视角"
+              : active?.state === "failed"
+                ? "生成失败"
+                : "等待结果"}
+          </strong>
+          {active?.error && <span>{active.error}</span>}
+        </div>
+      );
+    return (
+      <img
+        className="scene"
+        src={img(
+          view === "result" && active?.result ? active.result : source.id,
+        )}
+        alt={view === "source" ? "输入的原始场景" : "生成的新视角"}
+      />
+    );
+  }
+  return (
+    <div className="content">
+      <div className="heading">
+        <div>
+          <h1>镜头工作台</h1>
+          <p>从一张场景图出发，选择机位，生成同一场景的新视角。</p>
+        </div>
+      </div>
+      <div className="work-grid">
+        <div className="monitor-col">
+          <div className="panel monitor">
+            <div className="panel-head">
+              <h2>
+                <Frame size={18} />
+                画面监看
+              </h2>
+              <div className="seg">
+                {(["source", "result", "compare"] as const).map((v, i) => (
+                  <button
+                    key={v}
+                    aria-pressed={view === v}
+                    disabled={v !== "source" && !active?.result}
+                    onClick={() => setView(v)}
+                  >
+                    {["原图", "结果", "对照"][i]}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div
+              className={"screen " + (drag ? "drag" : "")}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDrag(true);
+              }}
+              onDragLeave={() => setDrag(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDrag(false);
+                if (e.dataTransfer.files[0])
+                  void loadFile(e.dataTransfer.files[0], "source");
+              }}
+            >
+              {source ? (
+                display()
+              ) : (
+                <>
+                  <div className="gate">
+                    <i />
+                    <i />
+                    <i />
+                    <i />
+                  </div>
+                  <div className="center">
+                    <span className="image-icon">
+                      <ImagePlus size={29} strokeWidth={1.35} />
+                    </span>
+                    <strong>将场景原图拖到这里</strong>
+                    <span>JPG、PNG、WebP · 最大 16 MB</span>
+                    <FilePick
+                      label="选择原图"
+                      disabled={locked}
+                      onFile={(f) => void loadFile(f, "source")}
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="monitor-foot">
+              <span>
+                <FileImage size={14} />
+                {source ? source.name : "等待导入原图"}
+              </span>
+              {source && (
+                <div>
+                  <FilePick
+                    small
+                    label="更换原图"
+                    disabled={locked}
+                    onFile={(f) => void loadFile(f, "source")}
+                  />
+                  <button
+                    className="iconbtn"
+                    aria-label="放大画面"
+                    onClick={() => fullScreen(true)}
+                  >
+                    <Maximize2 size={16} />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="panel prompt">
+            <button
+              className="disclosure"
+              aria-expanded={details}
+              onClick={() => setDetails(!details)}
+            >
+              <span>
+                <Focus size={18} />
+                本次模型指令
+              </span>
+              {details ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            </button>
+            {details && (
+              <div className="prompt-body">
+                <p>
+                  {custom && !reference
+                    ? "选择自定义机位图后，将在这里显示对应的模型指令。"
+                    : prompt}
+                </p>
+                <small>
+                  输入材料 · 场景原图 +{" "}
+                  {custom ? "自定义机位图" : "内置机位示意图"} + 文字指令
+                </small>
+              </div>
+            )}
+          </div>
+          {active && (
+            <div className="run-info">
+              <span>
+                {states[active.state]}
+                {active.elapsed != null ? " · " + active.elapsed + " 秒" : ""}
+              </span>
+              {active.error && <span role="alert">{active.error}</span>}
+              {busy(active) && (
+                <button
+                  onClick={async () => {
+                    try {
+                      await api("/shots/" + id + "/cancel", "POST");
+                      await refresh();
+                    } catch (e) {
+                      notify(errorText(e));
+                    }
+                  }}
+                >
+                  取消任务
+                </button>
+              )}
+              {active.result && (
+                <>
+                  <a href={img(active.result) + "?download=true"}>
+                    <Download size={14} />
+                    下载 PNG
+                  </a>
+                  <button onClick={() => onReview(id)}>
+                    进入评估 <ArrowUpRight size={14} />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+        <aside className="panel settings">
+          <div className="panel-head">
+            <h2>
+              <SlidersHorizontal size={17} />
+              镜头设置
+            </h2>
+          </div>
+          <div className="settings-body">
+            <label className="field">机位来源</label>
+            <div className="choice-tabs">
+              {["内置机位", "自定义机位图"].map((s, i) => (
+                <button
+                  key={s}
+                  disabled={locked}
+                  aria-pressed={custom === !!i}
+                  onClick={() => {
+                    if (custom !== !!i) {
+                      dirty();
+                      setCustom(!!i);
+                    }
+                  }}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+            {custom ? (
+              <div className="custom-ref">
+                {reference ? (
+                  <img src={img(reference.id)} alt="自定义机位参考图" />
+                ) : (
+                  <Focus size={23} />
+                )}
+                <small>
+                  {reference
+                    ? reference.name
+                    : "上传分镜草图或摄影机位置示意图。"}
+                </small>
+                <FilePick
+                  small
+                  label={reference ? "更换机位图" : "选择机位图"}
+                  onFile={(f) => void loadFile(f, "ref")}
+                  disabled={locked}
+                />
+              </div>
+            ) : (
+              <>
+                <div className="options">
+                  {config.presets.map((p, i) => (
+                    <button
+                      key={p.id}
+                      aria-pressed={preset === p.id}
+                      disabled={locked}
+                      onClick={() => {
+                        if (preset !== p.id) {
+                          dirty();
+                          setPreset(p.id);
+                        }
+                      }}
+                    >
+                      <span>
+                        {
+                          [
+                            <ChevronsLeftRight size={17} />,
+                            <Repeat2 size={17} />,
+                            <Focus size={17} />,
+                          ][i]
+                        }
+                      </span>
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+                <figure className="diagram">
+                  <img
+                    src={"/api/presets/" + preset + "/guide.png"}
+                    alt={presetTitle + "内置机位俯视示意"}
+                  />
+                  <figcaption>
+                    {config.presets.find((p) => p.id === preset)?.description}
+                    <span className="legend">
+                      <b>OLD</b> 原机位　<b>NEW</b> 新机位　<b>×</b> 注视点
+                    </span>
+                  </figcaption>
+                </figure>
+              </>
+            )}
+            <label className="field" htmlFor="direction">
+              补充说明 <small>选填</small>
+            </label>
+            <textarea
+              id="direction"
+              maxLength={800}
+              value={note}
+              disabled={locked}
+              onChange={(e) => {
+                dirty();
+                setNote(e.target.value);
+              }}
+              placeholder="例如：保留画面左侧的门，镜头仍朝向窗户。"
+            />
+            <button
+              className="primary generate"
+              disabled={!canSave || !config.provider}
+              onClick={() => void submit(true)}
+            >
+              {locked ? (
+                <LoaderCircle className="spin" size={17} />
+              ) : (
+                <ApertureIcon />
+              )}{" "}
+              {busy(active) ? "正在生成" : "生成新视角"}
+            </button>
+            <button
+              className="save"
+              disabled={!canSave}
+              onClick={() => void submit(false)}
+            >
+              <Save size={15} />
+              保存镜头方案
+            </button>
+            {!config.provider && (
+              <small className="hint">
+                <button type="button" className="configure-link" aria-haspopup="dialog" onClick={onConfigure}>配置模型</button>
+                后即可生成，也可以先保存方案。
+              </small>
+            )}
+          </div>
+        </aside>
+      </div>
+      {large && (
+        <div className="modal" role="dialog" aria-label="放大画面">
+          <button
+            className="modal-close"
+            aria-label="关闭放大画面"
+            onClick={() => fullScreen(false)}
+          >
+            <X />
+          </button>
+          {display()}
+        </div>
+      )}
+    </div>
+  );
+}
+function ApertureIcon() {
+  return <Focus size={17} />;
+}
