@@ -12,6 +12,8 @@ import {
   errorText,
   img,
   localTime,
+  pipelineLabels,
+  pipelineOf,
   states,
   upload,
   type Asset,
@@ -144,6 +146,9 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
     baseline = shots.find(
       (s) => s.parent === shot?.id && s.method === "direct",
     );
+  const pipeline = shot ? pipelineOf(shot) : "guided";
+  const geometry = pipeline === "geometry";
+  const methodLabel = pipelineLabels[pipeline];
   const [points, setPoints] = useState<Points>({}),
     [note, setNote] = useState(""),
     [verdict, setVerdict] = useState("待判断");
@@ -181,6 +186,9 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
         customReference: shot.reference,
         methods: [shot, baseline!].map((s) => ({
           method: s.method,
+          pipeline: pipelineOf(s),
+          projected: s.projected ?? null,
+          mask: s.mask ?? null,
           provider: s.provider,
           prompt: s.prompt,
           seconds: s.elapsed,
@@ -206,7 +214,7 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
       <div className="heading">
         <div>
           <h1>效果评估</h1>
-          <p>用同一张原图和同一目标机位，检查构图引导是否改善了结果。</p>
+          <p>用同一张原图和同一目标机位，对照直接提示和工作台生成的结果。</p>
         </div>
         <button
           className="secondary"
@@ -284,9 +292,11 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
           </span>
         </div>
         <div>
-          <strong>机位引导</strong>
+          <strong>{methodLabel}</strong>
           <span>
-            结合机位示意和完整编辑指令，约束朝向、场景保留和遮挡补全。
+            {geometry
+              ? "先将场景重投影到目标机位，再用模型补全蒙版覆盖的区域。"
+              : "结合机位示意和完整编辑指令，约束朝向、场景保留和遮挡补全。"}
           </span>
         </div>
       </div>
@@ -318,7 +328,7 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
             <div className="panel baseline">
               <h2>补齐直接提示对照</h2>
               <p>
-                已有机位引导结果。用同一原图及说明额外调用一次模型，得到直接提示结果。
+                {"已有" + methodLabel + "结果。用同一原图和说明生成直接提示结果。"}
               </p>
               {baseline && (
                 <p>
@@ -373,7 +383,7 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
                   <Lens
                     key={role}
                     id={[shot.source, baseline.result!, shot.result!][i]}
-                    title={["原图", "直接提示", "机位引导"][i]}
+                    title={["原图", "直接提示", methodLabel][i]}
                     zoom={zoom}
                     anchor={anchor}
                     marks={points[role]}
@@ -403,7 +413,9 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
                       "接近",
                       "无法判断",
                     ].map((v) => (
-                      <option key={v}>{v}</option>
+                      <option key={v} value={v}>
+                        {geometry && v === "引导更符合" ? "几何补图更符合" : v}
+                      </option>
                     ))}
                   </select>
                 </label>

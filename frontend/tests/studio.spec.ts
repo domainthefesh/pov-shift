@@ -108,6 +108,80 @@ test("upload, custom references, navigation during generation, review and persis
   ).toHaveLength(2);
   expect(errors).toEqual([]);
 });
+test("shoulder conversion exposes the reprojection and mask separately from the model result", async ({
+  page,
+  request,
+}) => {
+  const bytes = await (await request.get("/api/presets/right/guide.png")).body();
+  await page.goto("/");
+  await page.getByLabel("选择原图", { exact: true }).setInputFiles({
+    name: "geometry-scene.png",
+    mimeType: "image/png",
+    buffer: bytes,
+  });
+  await expect(page.locator(".pipeline-summary")).toContainText("几何重投影 + 补图");
+  await page.getByRole("button", { name: "生成新视角" }).click();
+  await expect(page.getByRole("link", { name: "下载 PNG" })).toBeVisible();
+  const result = page.getByRole("img", { name: "生成的新视角" });
+  const resultSrc = await result.getAttribute("src");
+  await page.getByRole("button", { name: "几何底图", exact: true }).click();
+  const projected = page.getByRole("img", { name: "几何重投影底图" });
+  await expect(projected).toBeVisible();
+  const projectedSrc = await projected.getAttribute("src");
+  expect(projectedSrc).not.toBe(resultSrc);
+  await page.getByRole("button", { name: "待补蒙版", exact: true }).click();
+  const mask = page.getByRole("img", { name: "待补区域蒙版" });
+  await expect(mask).toBeVisible();
+  const maskSrc = await mask.getAttribute("src");
+  expect(maskSrc).not.toBe(projectedSrc);
+  expect(maskSrc).not.toBe(resultSrc);
+  for (const url of [resultSrc, projectedSrc, maskSrc]) {
+    expect((await request.get(url!)).headers()["content-type"]).toContain("image/png");
+  }
+  await page.getByRole("button", { name: "结果", exact: true }).click();
+  await expect(result).toHaveAttribute("src", resultSrc!);
+  await page.getByRole("link", { name: "镜头记录", exact: true }).click();
+  await expect(page.getByRole("button", { name: /geometry-scene.png/ })).toContainText("几何重投影 + 补图");
+});
+
+test("Wanx selection supports shoulder geometry and explains modes requiring another model", async ({ page }) => {
+  const server = await launchTestServer(true);
+  try {
+    await page.goto(server.address);
+    await page.getByRole("button", { name: "模型待配置", exact: true }).click();
+    const panel = page.getByRole("dialog", { name: "模型设置" });
+    await panel.getByLabel("服务商").selectOption("wanx");
+    await expect(panel).toContainText("蒙版补图");
+    await panel.locator("input[type=password]").fill("fixture-wanx-key");
+    await panel.getByRole("button", { name: "应用配置" }).click();
+    await expect(panel).toHaveCount(0);
+
+    const guide = await page.request.get(server.address + "/api/presets/right/guide.png");
+    const bytes = await guide.body();
+    await page.getByLabel("选择原图", { exact: true }).setInputFiles({
+      name: "wanx-scene.png",
+      mimeType: "image/png",
+      buffer: bytes,
+    });
+    const generate = page.getByRole("button", { name: "生成新视角" });
+    await expect(generate).toBeEnabled();
+    await page.getByRole("button", { name: "第一人称", exact: true }).click();
+    await expect(generate).toBeDisabled();
+    await expect(page.getByRole("button", { name: "更换模型", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "保存镜头方案", exact: true })).toBeEnabled();
+    await page.getByRole("button", { name: "自定义机位图", exact: true }).click();
+    await page.getByLabel("选择机位图", { exact: true }).setInputFiles({
+      name: "wanx-reference.png",
+      mimeType: "image/png",
+      buffer: bytes,
+    });
+    await expect(generate).toBeDisabled();
+    await expect(page.getByRole("button", { name: "保存镜头方案", exact: true })).toBeEnabled();
+  } finally {
+    await server.stop();
+  }
+});
+
 test("mobile preset-only draft is editable and fits screen", async ({
   page,
   request,

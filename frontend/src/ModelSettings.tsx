@@ -82,7 +82,7 @@ export function ModelSettings({ config, connected, checking, retry, close, appli
         ) : managed ? (
           <>
             <h3>{config.provider}</h3>
-            <p>工作室正在使用团队适配器。生成时，适配器会收到原图、文字指令和选定的机位参考。</p>
+            <p>工作室正在使用团队适配器。越肩补图接收几何底图、蒙版和文字。机位引导接收原图、参考图和文字。</p>
           </>
         ) : vendor && (
           <>
@@ -97,6 +97,7 @@ export function ModelSettings({ config, connected, checking, retry, close, appli
               <select id="image-model" value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
                 {vendor.models.map((id) => <option key={id} value={id}>{id}</option>)}
               </select>
+              {vendorId === "wanx" && <p>万相支持几何底图的蒙版补图。第一人称和自定义机位请使用其他图像编辑模型。</p>}
             </div>
             <div className="model-field">
               <div className="key-label">

@@ -20,7 +20,11 @@ if __name__ == "__main__":
             "def render_view(image, instruction, reference):\n"
             "    time.sleep(0.8)\n"
             "    if instruction['note'] == 'TEST-FAIL': raise ValueError('fixture failure')\n"
-            "    if instruction['method'] == 'guided': assert reference is not None\n"
+            "    if instruction.get('pipeline') == 'geometry':\n"
+            "        assert instruction['reference_kind'] == 'mask' and reference.mode == 'L'\n"
+            "        assert reference.size == image.size and reference.getextrema() == (0, 255)\n"
+            "    elif instruction['method'] == 'guided':\n"
+            "        assert reference is not None\n"
             "    return Image.new('RGB', image.size, 'green' if instruction['method']=='guided' else 'gray')\n",
             encoding="utf-8")
         os.environ["POV_STUDIO_ADAPTER"] = str(adapter)

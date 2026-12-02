@@ -1,6 +1,6 @@
 """第一人称图片 -> 第三人称越肩视角（OTS）转换。
 
-处理链路：原图 -> MiDaS 深度估计 -> 3D 反投影 -> 越肩相机重投影
+处理链路：原图 -> 相对深度估计 -> 3D 反投影 -> 越肩相机重投影
           -> 空洞填充 -> 可选透明人物前景 PNG 合成。
 
 重要说明：
@@ -88,6 +88,12 @@ def rasterize(img_rgb: np.ndarray, near: np.ndarray, fx: float, fy: float,
     holes = np.ones(H * W, dtype=bool)
     holes[dest] = False
     return out, holes.reshape(H, W)
+
+
+def heuristic_near(width: int, height: int) -> np.ndarray:
+    """Use the top of the frame as far and the bottom as near."""
+    rows = np.linspace(0.0, 1.0, height, dtype=np.float32)
+    return np.broadcast_to(rows[:, None], (height, width))
 
 
 def normalize_depth_map(depth: np.ndarray, width: int, height: int) -> np.ndarray:
@@ -199,12 +205,12 @@ def fill_doubao(out: np.ndarray, holes: np.ndarray) -> np.ndarray:
 
 
 def fill_wanx(out: np.ndarray, holes: np.ndarray, seed: int | None = None,
-              strict_fill: bool = False) -> np.ndarray:
+              strict_fill: bool = False, *, prompt: str | None = None) -> np.ndarray:
     import base64
     import outpaint
     if strict_fill:
         base = Image.fromarray(diffuse_prior(out, holes))  # 结构草稿做底图，压低幻觉
-        prompt = (
+        default_prompt = (
             "画面是同一场景机位移动后的样子，白色蒙版圈出的区域是缺失部分，"
             "底图中这些区域已用大致颜色做了示意草稿。"
             "请严格依据草稿和周围已有的结构补全：保持草稿的颜色、线条走向、材质与光影不变，"
@@ -214,7 +220,7 @@ def fill_wanx(out: np.ndarray, holes: np.ndarray, seed: int | None = None,
         )
     else:
         base = Image.fromarray(out)  # test2 配方：黑洞底图 + 简洁提示词
-        prompt = (
+        default_prompt = (
             "画面是同一场景机位移动后的样子，黑色区域是缺失的墙面、地面和物体边缘。"
             "请只补全这些缺失区域：延续墙地交界、透视走向和光照方向，让补出的内容与周围自然衔接。"
             "非缺失区域必须保持完全不变，不要重绘、不要添加人物或新物体，"
@@ -233,7 +239,7 @@ def fill_wanx(out: np.ndarray, holes: np.ndarray, seed: int | None = None,
     payload = {
         "model": "wanx2.1-imageedit",
         "input": {"function": "description_edit_with_mask",
-                  "prompt": prompt,
+                  "prompt": prompt if prompt is not None else default_prompt,
                   "base_image_url": outpaint.data_uri(base),
                   "mask_image_url": png_uri(mask)},
         "parameters": parameters,
@@ -479,8 +485,7 @@ def main() -> int:
         W, H = W2, H2
 
     if args.depth == "heuristic":
-        near = np.broadcast_to(
-            np.linspace(1.0, 0.0, H, dtype=np.float32)[:, None], (H, W)).copy()
+        near = heuristic_near(W, H)
         print("启发式近度图完成（近地远天，免安装）")
     else:
         print("加载深度模型（首次会自动下载，约 470MB，请耐心等待）…")

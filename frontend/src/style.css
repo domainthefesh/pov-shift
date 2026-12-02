@@ -512,6 +512,15 @@ html:has(.model-dialog[open]) {
   align-items: center;
   gap: 8px;
 }
+.stage-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  min-height: 42px;
+  padding: 7px 15px;
+  border-bottom: 1px solid var(--line);
+}
 .monitor-foot {
   justify-content: space-between;
   padding: 10px 15px;
@@ -678,6 +687,18 @@ textarea::placeholder {
 }
 .generate:disabled {
   opacity: 0.72;
+}
+.pipeline-summary {
+  margin: 12px 0 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.pipeline-summary span {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  line-height: 1.55;
 }
 .settings .hint {
   display: block;

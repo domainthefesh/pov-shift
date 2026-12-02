@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .jobs import Jobs
-from .plans import PRESETS, catalog, guide_png, instruction
+from .plans import PRESETS, build_plan, catalog, guide_png
 from .provider import VENDORS, SessionModel, app_root, model_status
 from .store import MAX_BYTES, Store
 
@@ -144,12 +144,12 @@ def create_app(data=None, web=None):
     def plan(p: Plan):
         if p.reference:
             store().asset(p.reference)
-        return {"prompt":instruction(p.preset,p.note,bool(p.reference))}
+        return build_plan(p.preset, p.note, bool(p.reference))
 
     @app.post("/api/shots", status_code=201)
     def make(p: NewShot):
-        prompt = instruction(p.preset, p.note, bool(p.reference))
-        return view(store().create(p.source,p.reference,p.preset,p.note,prompt))
+        plan = build_plan(p.preset, p.note, bool(p.reference))
+        return view(store().create(p.source, p.reference, p.preset, p.note, **plan))
 
     @app.get("/api/shots")
     def listing():
@@ -181,17 +181,20 @@ def create_app(data=None, web=None):
         parent = store().shot(key)
         if parent["method"] != "guided" or parent["state"] != "succeeded":
             raise HTTPException(409, "请先完成引导生成。")
-        if not model_status(app.state.jobs.session_model)[0]:
-            raise HTTPException(503, "模型待连接。")
         with store().connect() as db:
-            existing = db.execute("SELECT id FROM shots WHERE parent=? ORDER BY created DESC LIMIT 1",(key,)).fetchone()
-        if existing:
-            shot = store().shot(existing["id"])
-            if shot["state"] in {"failed","cancelled","draft"}:
-                app.state.jobs.start(shot["id"])
-            return view(store().shot(shot["id"]))
-        prompt = instruction(parent["preset"],parent["note"],bool(parent["reference"]),"direct")
-        shot = store().create(parent["source"],parent["reference"],parent["preset"],parent["note"],prompt,"direct",key)
+            existing = db.execute("SELECT id FROM shots WHERE parent=? ORDER BY created DESC LIMIT 1", (key,)).fetchone()
+        shot = store().shot(existing["id"]) if existing else None
+        if shot and shot["state"] in {"queued", "running", "succeeded"}:
+            return view(shot)
+        _, selected = model_status(app.state.jobs.session_model)
+        if not selected:
+            raise HTTPException(503, "模型待连接。")
+        if parent["provider"] not in {None, "外部导入", selected}:
+            raise HTTPException(409, "请切换回生成引导成片时使用的模型，再生成对照图。")
+        if shot is None:
+            plan = build_plan(parent["preset"], parent["note"], bool(parent["reference"]), "direct")
+            shot = store().create(parent["source"], parent["reference"], parent["preset"], parent["note"],
+                                  method="direct", parent=key, **plan)
         app.state.jobs.start(shot["id"])
         return view(store().shot(shot["id"]))
 

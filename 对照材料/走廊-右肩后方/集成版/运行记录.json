@@ -1,0 +1,80 @@
+{
+  "任务": "保持空间里无人，镜头仍朝向走廊尽头的亮窗。",
+  "运行入口": "打包后的 Windows 工作台，通过 Chrome 上传原图并完成几何生成和效果评估。",
+  "模型调用": "实测补图使用图像生成工具。工具收到这次右肩投影和对应蒙版，结果经临时适配器进入工作台的蒙版合成。直接组复用同一工具先前针对同一原图和要求生成的结果。两组均未通过百炼现场密钥调用。",
+  "补图工具指令概要": "保持投影的画幅、位置和比例，在白色蒙版内延续墙面、柜体、白色板材和地砖。观察方向仍朝亮窗，室内无人。",
+  "界面耗时字段": "隔离验收中工作台读入已生成的模型结果。记录中的 elapsed 只计本地任务与合成。",
+  "蒙版": {
+    "白色": "待补缺区",
+    "黑色": "保留投影",
+    "比例": 0.21709415584415584,
+    "逐像素保留像素数": 626951
+  },
+  "素材_SHA256": {
+    "集成版\\重投影底图.png": "2bc5263be964fb8d8edc196777be6cdb11a45850acc66a0071b0279704ba5a30",
+    "集成版\\缺区蒙版.png": "29f61d048bf176858237e888174d4e12a34c838d1a27e360cce216c8cb12212f",
+    "集成版\\项目几何补图.png": "7991213d159d0bd3264a6d95d5828a4843e494b4b7a0306eab3e70249d2aaf01",
+    "原图.png": "b9019ad2b26e20775144de1edd44e0fadab28a8e2c4435a9acb926628050fe48",
+    "模型直接生成.png": "b06040382df143901ecf55ef6f7fde052b56e31f6e0a108642de05456d320631"
+  },
+  "任务记录": {
+    "shot": {
+      "id": "67ba6e072d7f4a71acc751736fc14ed2",
+      "source": "62df46d32cdc4e69b04e3358e39dfb72",
+      "reference": null,
+      "preset": "right",
+      "note": "保持空间里无人，镜头仍朝向走廊尽头的亮窗。",
+      "prompt": "输入包括黑白蒙版和已经完成机位重投影的场景图。只补全蒙版白色的缺失区域，黑色区域已有像素须保持原样。延续可见的墙面、地面、透视、材质和光照，保持同一场景。维持草稿的相机位置、构图和图像比例，输出完整场景图，不绘制蒙版、示意线或文字。\n用户补充：保持空间里无人，镜头仍朝向走廊尽头的亮窗。",
+      "method": "guided",
+      "parent": null,
+      "state": "succeeded",
+      "result": "66a5919cff6c4372bdc112c3c29ffac5",
+      "error": null,
+      "provider": "团队适配器",
+      "elapsed": 0.86,
+      "created": "2026-12-02T17:01:54.892239+00:00",
+      "review": null,
+      "pipeline": "geometry",
+      "projected": "e28da9017f71491d95797618b6d58d3e",
+      "mask": "1354bbedd70e4998b4df41591e9b6a87",
+      "source_name": "source.png"
+    },
+    "direct": {
+      "id": "2a911ce719e44fa6a445dd0c33656102",
+      "source": "62df46d32cdc4e69b04e3358e39dfb72",
+      "reference": null,
+      "preset": "right",
+      "note": "保持空间里无人，镜头仍朝向走廊尽头的亮窗。",
+      "prompt": "把原图改为右肩后方视角。\n用户补充：保持空间里无人，镜头仍朝向走廊尽头的亮窗。",
+      "method": "direct",
+      "parent": "67ba6e072d7f4a71acc751736fc14ed2",
+      "state": "succeeded",
+      "result": "9041d32edbd544e38149d99b2ec5a005",
+      "error": null,
+      "provider": "团队适配器",
+      "elapsed": 0.53,
+      "created": "2026-12-02T17:01:56.965960+00:00",
+      "review": null,
+      "pipeline": "direct",
+      "projected": null,
+      "mask": null,
+      "source_name": "source.png"
+    },
+    "pageErrors": []
+  },
+  "工作进程输入": {
+    "preset": "right",
+    "method": "guided",
+    "note": "保持空间里无人，镜头仍朝向走廊尽头的亮窗。",
+    "prompt": "输入包括黑白蒙版和已经完成机位重投影的场景图。只补全蒙版白色的缺失区域，黑色区域已有像素须保持原样。延续可见的墙面、地面、透视、材质和光照，保持同一场景。维持草稿的相机位置、构图和图像比例，输出完整场景图，不绘制蒙版、示意线或文字。\n用户补充：保持空间里无人，镜头仍朝向走廊尽头的亮窗。",
+    "pipeline": "geometry",
+    "reference_kind": "mask",
+    "input_size": [
+      1144,
+      700
+    ],
+    "input_pixel_sha256": "14d26778cbc8b99978c35d923035574be7081355856ebdb4b840718b2809b6c1",
+    "reference_pixel_sha256": "989283961271f101172d521f438009a1f968a1c56e31acfb1580582e7aabb82b",
+    "model_output_sha256": "b9526b0448bddf0c38e621395fa329fe07d65768033c091f2876d10ecbc9f9cd"
+  }
+}

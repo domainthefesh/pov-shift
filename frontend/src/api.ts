@@ -1,4 +1,5 @@
 export type Camera = "right" | "left" | "first";
+export type Pipeline = "geometry" | "guided" | "direct";
 export type Asset = {
   id: string;
   name: string;
@@ -46,6 +47,9 @@ export type Shot = {
   note: string;
   prompt: string;
   method: "direct" | "guided";
+  pipeline?: Pipeline;
+  projected?: string | null;
+  mask?: string | null;
   parent: string | null;
   state: State;
   result: string | null;
@@ -56,6 +60,14 @@ export type Shot = {
   source_name: string;
   review: Review | null;
 };
+export const pipelineOf = (shot: Shot): Pipeline => shot.pipeline ?? shot.method;
+
+export const pipelineLabels: Record<Pipeline, string> = {
+  geometry: "几何重投影 + 补图",
+  guided: "机位引导",
+  direct: "直接提示",
+};
+
 export const states: Record<State, string> = {
   draft: "已存方案",
   queued: "排队中",

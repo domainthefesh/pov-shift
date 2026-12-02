@@ -15,6 +15,8 @@ import {
   errorText,
   img,
   localTime,
+  pipelineLabels,
+  pipelineOf,
   states,
   type Config,
   type Shot,
@@ -232,6 +234,7 @@ export default function App() {
                             ? "自定义机位"
                             : config.presets.find((p) => p.id === s.preset)
                                 ?.name}
+                          {" · " + pipelineLabels[pipelineOf(s)]}
                         </span>
                       </div>
                     </button>
