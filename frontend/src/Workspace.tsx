@@ -22,8 +22,10 @@ import {
   busy,
   img,
   errorText,
+  pipelineDescriptions,
   pipelineLabels,
   pipelineOf,
+  projectionPreview,
   states,
   upload,
   type Asset,
@@ -33,7 +35,7 @@ import {
   type Shot,
 } from "./api";
 
-type Display = "source" | "result" | "compare" | "projected" | "mask";
+type Display = "source" | "result" | "compare" | "projected" | "mask" | "shoulder" | "camera-preview";
 
 const resultTabs = [
   { view: "source", label: "原图" },
@@ -118,15 +120,25 @@ export function Workspace({
     [planError, setPlanError] = useState(false),
     [details, setDetails] = useState(false);
   const [large, setLarge] = useState(false);
+  const [geometricPreview, setGeometricPreview] = useState<string | null>(null);
+  const [previewing, setPreviewing] = useState(false);
   const active = shots.find((s) => s.id === id);
-  const locked = working || busy(active);
-  const reusable = active && ["draft", "failed", "cancelled"].includes(active.state);
-  const formPipeline = custom || preset === "first" ? "guided" : "geometry";
-  const nextPipeline = reusable ? pipelineOf(active) : formPipeline;
+  const locked = working || previewing || busy(active);
+  const usesReferenceGuide = custom || preset === "first";
+  const maskedFill = config.legacy_mask && !usesReferenceGuide;
+  const formPipeline = usesReferenceGuide ? "guided" : maskedFill ? "geometry" : "whole_frame";
+  const reusable = active && pipelineOf(active) === formPipeline &&
+    ["draft", "failed", "cancelled"].includes(active.state);
   const currentPipeline = active ? pipelineOf(active) : (plan?.pipeline ?? formPipeline);
-  const unsupported = config.cloud_vendor === "wanx" && nextPipeline === "guided";
+  const unsupported = config.legacy_mask && usesReferenceGuide;
+  const needsDepth = !usesReferenceGuide && !config.depth_ready;
   const projected = active?.projected;
   const mask = active?.mask;
+  const shoulder =
+    active?.state === "succeeded" && active.observer && active.result
+      ? "/api/shots/" + encodeURIComponent(active.id) + "/shoulder.png"
+      : null;
+  const shoulderPreview = view === "shoulder" ? shoulder : null;
   const hydrate = (s: Shot | null) => {
     setSource(s ? { id: s.source, name: s.source_name } : null);
     setRef(s?.reference ? { id: s.reference, name: "已保存的机位图" } : null);
@@ -135,6 +147,7 @@ export function Workspace({
     setNote(s?.note ?? "");
     setId(s?.id ?? "");
     setView(s?.result ? "result" : "source");
+    setGeometricPreview(null);
     setDetails(false);
     setLarge(false);
   };
@@ -165,6 +178,7 @@ export function Workspace({
         preset,
         note,
         reference: custom ? reference?.id : null,
+        masked_fill: maskedFill,
       })
         .then((x) => {
           if (!dead) setPlan(x);
@@ -177,7 +191,7 @@ export function Workspace({
       dead = true;
       clearTimeout(t);
     };
-  }, [preset, note, custom, reference?.id]);
+  }, [preset, note, custom, reference?.id, maskedFill]);
   useEffect(() => {
     if (!large) return;
     const fn = (e: KeyboardEvent) => {
@@ -186,7 +200,11 @@ export function Workspace({
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
   }, [large]);
+  useEffect(() => () => {
+    if (geometricPreview) URL.revokeObjectURL(geometricPreview);
+  }, [geometricPreview]);
   const dirty = () => {
+    setGeometricPreview(null);
     setId("");
     localStorage.removeItem("pov.active");
     setView("source");
@@ -206,17 +224,32 @@ export function Workspace({
     }
   }
   const canSave = source && (!custom || reference) && !locked;
+  async function previewCamera() {
+    if (!source || locked || needsDepth || custom || preset === "first") return;
+    setPreviewing(true);
+    try {
+      const preview = await projectionPreview(source.id, preset);
+      setGeometricPreview(preview);
+      setView("camera-preview");
+    } catch (e) {
+      notify(errorText(e));
+    } finally {
+      setPreviewing(false);
+    }
+  }
+
   async function submit(generate: boolean) {
-    if (!canSave || !source || (generate && (!config.provider || unsupported))) return;
+    if (!canSave || !source || (generate && (!config.provider || unsupported || needsDepth))) return;
     setWorking(true);
     try {
       let shot = active;
-      if (!shot || (!reusable && generate)) {
+      if (!shot || (generate && !reusable) || pipelineOf(shot) !== formPipeline) {
         shot = await api<Shot>("/shots", "POST", {
           source: source.id,
           reference: custom ? reference?.id : null,
           preset,
           note,
+          masked_fill: maskedFill,
         });
         setId(shot.id);
       }
@@ -243,6 +276,20 @@ export function Workspace({
   };
   function display() {
     if (!source) return null;
+    if (view === "camera-preview" && geometricPreview)
+      return <img className="scene" src={geometricPreview} alt="带肩几何机位预览" />;
+    if (shoulderPreview)
+      return (
+        <img
+          className="scene"
+          src={shoulderPreview}
+          alt="含虚拟肩膀的生成结果"
+          onError={() => {
+            setView("result");
+            notify("暂时无法加载虚拟肩膀，请再试一次。");
+          }}
+        />
+      );
     if (view === "compare" && active?.result)
       return (
         <div className="wipe">
@@ -267,9 +314,11 @@ export function Workspace({
           <LoaderCircle className={busy(active) ? "spin" : ""} />
           <strong>
             {busy(active)
-              ? currentPipeline === "geometry"
-                ? "正在重投影和补图"
-                : "模型正在生成视角"
+              ? currentPipeline === "whole_frame"
+                ? "正在重投影并统一编辑画面"
+                : currentPipeline === "geometry"
+                  ? "正在重投影和补图"
+                  : "模型正在生成视角"
               : active?.state === "failed"
                 ? "生成失败"
                 : "等待结果"}
@@ -281,7 +330,7 @@ export function Workspace({
       view === "projected" && projected
         ? { id: projected, alt: "几何重投影底图" }
         : view === "mask" && mask
-          ? { id: mask, alt: "待补区域蒙版" }
+          ? { id: mask, alt: "投影缺区蒙版" }
           : view === "result" && active?.result
             ? { id: active.result, alt: "生成的新视角" }
             : { id: source.id, alt: "输入的原始场景" };
@@ -355,9 +404,14 @@ export function Workspace({
                 </>
               )}
             </div>
-            {(projected || mask) && (
+            {(projected || mask || shoulder || geometricPreview) && (
               <div className="stage-tools">
-                <div className="seg" role="group" aria-label="几何处理预览">
+                <div className="seg" role="group" aria-label="成片和处理过程预览">
+                  {geometricPreview && (
+                    <button type="button" aria-pressed={view === "camera-preview"} onClick={() => setView("camera-preview")}>
+                      机位预览
+                    </button>
+                  )}
                   {projected && (
                     <button
                       type="button"
@@ -373,12 +427,35 @@ export function Workspace({
                       aria-pressed={view === "mask"}
                       onClick={() => setView("mask")}
                     >
-                      待补蒙版
+                      {currentPipeline === "whole_frame" ? "投影缺区" : "待补蒙版"}
+                    </button>
+                  )}
+                  {shoulder && (
+                    <button
+                      type="button"
+                      aria-pressed={view === "shoulder"}
+                      onClick={() => setView(view === "shoulder" ? "result" : "shoulder")}
+                    >
+                      虚拟肩膀
                     </button>
                   )}
                 </div>
+                {view === "camera-preview" && geometricPreview && (
+                  <span className="hint">本地投影已显示目标机位和肩部。黑色区域由图像模型在生成成片时补全。</span>
+                )}
+                {shoulderPreview && (
+                  <span className="hint">
+                    {active?.preset === "right"
+                      ? "右肩机位，观察者的肩部从画面左下入镜。"
+                      : "左肩机位，观察者的肩部从画面右下入镜。"}
+                  </span>
+                )}
                 {view === "mask" && (
-                  <span className="hint">白色区域交给模型补图，黑色区域保留底图。</span>
+                  <span className="hint">
+                    {currentPipeline === "whole_frame"
+                      ? "白色标出投影缺区，最终画面由模型统一编辑。"
+                      : "白色区域交给模型补图，黑色区域保留底图。"}
+                  </span>
                 )}
               </div>
             )}
@@ -425,7 +502,9 @@ export function Workspace({
                     ? "选择自定义机位图后，将在这里显示对应的模型指令。"
                     : (active?.prompt ?? plan?.prompt ?? (planError ? "暂时无法读取模型指令。" : ""))}
                 </p>
-                {currentPipeline === "geometry" ? (
+                {currentPipeline === "whole_frame" ? (
+                  <small>模型输入 · 几何底图 + 场景原图 + 文字指令</small>
+                ) : currentPipeline === "geometry" ? (
                   <small>补图输入 · 几何底图 + 待补蒙版 + 文字指令</small>
                 ) : (
                   <small>
@@ -459,9 +538,9 @@ export function Workspace({
               )}
               {active.result && (
                 <>
-                  <a href={img(active.result) + "?download=true"}>
+                  <a href={(shoulderPreview ?? img(active.result)) + "?download=true"}>
                     <Download size={14} />
-                    下载 PNG
+                    {shoulderPreview ? "下载加肩版 PNG" : "下载 PNG"}
                   </a>
                   <button onClick={() => onReview(id)}>
                     进入评估 <ArrowUpRight size={14} />
@@ -559,12 +638,10 @@ export function Workspace({
               </>
             )}
             <p className="pipeline-summary">
-              <strong>{pipelineLabels[nextPipeline]}</strong>
-              <span>
-                {nextPipeline === "geometry"
-                  ? "先按新机位重投影，再用大模型补全空缺。"
-                  : "将原图、机位参考和文字指令交给大模型编辑。"}
-              </span>
+              <strong>{pipelineLabels[formPipeline]}</strong>
+              <span>{pipelineDescriptions[formPipeline]}</span>
+              {maskedFill && <span>万相 2.1 使用蒙版补图。切换到万相 2.7 可统一编辑画面。</span>}
+              {needsDepth && <span>本地深度模型待安装。安装后重启工作台即可使用左右肩机位。</span>}
             </p>
             <label className="field" htmlFor="direction">
               补充说明 <small>选填</small>
@@ -578,11 +655,19 @@ export function Workspace({
                 dirty();
                 setNote(e.target.value);
               }}
-              placeholder="例如：保留画面左侧的门，镜头仍朝向窗户。"
+              placeholder={preset === "first" && !custom
+                ? "例如：从穿蓝衣的人的眼位看向窗户。"
+                : "例如：保留画面左边的门，镜头仍朝向窗户。"}
             />
+            {!usesReferenceGuide && (
+              <button type="button" className="save" disabled={!canSave || needsDepth} onClick={() => void previewCamera()}>
+                <Frame size={15} />
+                {previewing ? "正在计算机位" : "预览带肩机位"}
+              </button>
+            )}
             <button
               className="primary generate"
-              disabled={!canSave || !config.provider || unsupported}
+              disabled={!canSave || !config.provider || unsupported || needsDepth}
               aria-describedby={unsupported ? "pipeline-compatibility" : undefined}
               onClick={() => void submit(true)}
             >
@@ -603,10 +688,7 @@ export function Workspace({
             </button>
             {unsupported && (
               <small className="hint" id="pipeline-compatibility">
-                当前万相补图支持几何重投影。
-                {reusable && formPipeline === "geometry"
-                  ? "请新建左肩或右肩镜头，或"
-                  : "请选择内置左肩或右肩机位，或"}
+                此镜头需要支持多图参考的模型，请
                 <button
                   type="button"
                   className="configure-link"

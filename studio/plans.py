@@ -14,6 +14,9 @@ class Preset:
     position: tuple[int, int]
 
 
+PROJECTION_PIPELINES = {"whole_frame", "geometry"}
+
+
 PRESETS = {
     p.id: p for p in (
         Preset("right", "右肩后方", "向右后方拉开，仍朝向原目标", "把相机移到观察者右肩后方，略微后退，仍朝向原注视目标；呈现近景相对远景向左的视差。", (230, 140)),
@@ -28,11 +31,14 @@ def catalog():
             for p in PRESETS.values()]
 
 
-def build_plan(preset, note, custom=False, method="guided"):
+def build_plan(preset, note, custom=False, method="guided", *, masked_fill=False):
+    shoulder_preset = preset in {"left", "right"} and not custom
+    if masked_fill and not shoulder_preset:
+        raise ValueError("蒙版补全兼容模式仅适用于内置左右肩机位。")
     if method == "direct":
         pipeline = "direct"
-    elif preset in {"left", "right"} and not custom:
-        pipeline = "geometry"
+    elif shoulder_preset:
+        pipeline = "geometry" if masked_fill else "whole_frame"
     else:
         pipeline = "guided"
     return {"pipeline": pipeline, "prompt": instruction(preset, note, custom, pipeline)}
@@ -42,6 +48,18 @@ def instruction(preset, note, custom=False, method="guided"):
     if method == "direct":
         target = ("按第一张机位参考图改变第二张原图的视角。" if custom
                   else f"把原图改为{PRESETS[preset].name}视角。")
+    elif method == "whole_frame":
+        target = (
+            f"目标机位是{PRESETS[preset].name}。{PRESETS[preset].instruction}"
+            "第一张图是已完成机位重投影的几何底图，整图的机位与构图以这张图为准。"
+            "沿用第一张图中近景、远景的位置、大小、遮挡关系及主要线条，保持视线朝向与画幅。"
+            "保持第一张图的完整取景，禁止裁切、缩放或重新居中。保留已有的人物，不额外画入观察者或肩膀。"
+            "其中黑色缺区代表新露出的空间，请沿可见结构补出同一场景。"
+            "第二张图是原图，用作物件、材质、色温、光照和清晰度的参考。"
+            "统一编辑整张图，让墙面、地面、物体边缘和纹理跨过缺区自然衔接。"
+            "修整重投影造成的锯齿、断线与轻微形变，理顺建筑的竖直边缘，同时保留近景和远景的相对位置。"
+            "输出一张连续完整的场景照片，去掉黑块、蒙版与示意线。"
+        )
     elif method == "geometry":
         target = (
             "输入包括黑白蒙版和已经完成机位重投影的场景图。"

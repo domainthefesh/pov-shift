@@ -10,18 +10,19 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, SecretStr, model_validator
 
-from .plans import guide_image
+from .plans import PROJECTION_PIPELINES, guide_image
 
 
 DEFAULT_MODEL = "qwen-image-2.0"
 WANX_MODEL = "wanx2.1-imageedit"
+WAN_EDIT_MODELS = ["wan2.7-image", "wan2.7-image-pro"]
 BEIJING_ENDPOINT = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 
 
 VENDORS = {
     "qwen": {"name": "阿里云百炼", "models": [DEFAULT_MODEL, "qwen-image-2.0-pro"],
              "keys_url": "https://help.aliyun.com/zh/model-studio/get-api-key", "key_label": "百炼 API Key（北京）"},
-    "wanx": {"name": "阿里云百炼（万相）", "models": [WANX_MODEL],
+    "wanx": {"name": "阿里云百炼（万相）", "models": [*WAN_EDIT_MODELS, WANX_MODEL],
              "keys_url": "https://help.aliyun.com/zh/model-studio/get-api-key", "key_label": "百炼 API Key（北京）"},
     "openai": {"name": "OpenAI", "models": ["gpt-image-2"],
                "keys_url": "https://platform.openai.com/api-keys", "key_label": "OpenAI API Key"},
@@ -66,13 +67,16 @@ def model_status(session=None):
     return None, None
 
 
+def uses_legacy_mask(vendor, model):
+    return vendor == "wanx" and model == WANX_MODEL
+
+
 def validate_pipeline(vendor, model, pipeline, custom):
-    if vendor != "wanx":
-        return
-    if model != WANX_MODEL:
-        raise ValueError(f"万相编辑仅支持模型 {WANX_MODEL}。")
-    if pipeline == "guided" or custom:
-        raise ValueError("万相支持左右越肩的几何补全。第一人称、自定义机位和旧版参考图任务请选择千问、OpenAI 或 Gemini。")
+    if uses_legacy_mask(vendor, model):
+        if pipeline == "whole_frame":
+            raise ValueError("万相 2.1 使用蒙版补全。整图编辑可选择万相 2.7、千问、OpenAI 或 Gemini。")
+        if pipeline == "guided" or custom:
+            raise ValueError("第一人称和自定义机位需要支持多图参考的图像模型。")
 
 
 def jpeg_bytes(image):
@@ -95,17 +99,21 @@ def checked_json(response):
     return response.json()
 
 
-def qwen_edit(client, images, model, key, prompt):
+def dashscope_edit(client, images, model, key, prompt):
     content = [{"image": "data:image/jpeg;base64," + base64.b64encode(data).decode()} for data in images]
     content.append({"text": prompt})
     endpoint = os.environ.get("POV_IMAGE_ENDPOINT", BEIJING_ENDPOINT)
+    parameters = {"n": 1, "watermark": False}
+    if model not in WAN_EDIT_MODELS:
+        parameters["prompt_extend"] = False
     payload = {"model": model, "input": {"messages": [{"role": "user", "content": content}]},
-               "parameters": {"n": 1, "watermark": False, "prompt_extend": False}}
+               "parameters": parameters}
     reply = checked_json(client.post(endpoint, json=payload, headers={"Authorization": "Bearer " + key}))
-    parts = reply["output"]["choices"][0]["message"]["content"]
+    choices = reply.get("output", {}).get("choices", [])
+    parts = choices[0].get("message", {}).get("content", []) if choices else []
     url = next((p["image"] for p in parts if "image" in p), "")
     if not url.startswith("https://"):
-        raise ValueError("千问没有返回可下载的结果图。")
+        raise ValueError("百炼没有返回可下载的结果图。")
     data = client.get(url, follow_redirects=True)
     if not data.is_success:
         raise ValueError(f"结果图下载失败（HTTP {data.status_code}）。")
@@ -176,11 +184,11 @@ def wanx_mask_edit(projected, mask, prompt):
 def cloud_edit(source, guide, prompt):
     vendor = os.getenv("POV_IMAGE_PROVIDER", "qwen")
     model = os.getenv("POV_IMAGE_MODEL") or VENDORS[vendor]["models"][0]
-    if vendor == "wanx":
+    if uses_legacy_mask(vendor, model):
         validate_pipeline(vendor, model, "direct", guide is not None)
         return wanx_plain_edit(source, prompt)
     images = [jpeg_bytes(guide), jpeg_bytes(source)] if guide is not None else [jpeg_bytes(source)]
-    editors = {"qwen": qwen_edit, "openai": openai_edit, "gemini": gemini_edit}
+    editors = {"qwen": dashscope_edit, "wanx": dashscope_edit, "openai": openai_edit, "gemini": gemini_edit}
     with httpx.Client(timeout=120) as client:
         output = editors[vendor](client, images, model, os.environ[KEY_ENV[vendor]], prompt)
     with Image.open(BytesIO(output)) as result:
@@ -209,20 +217,29 @@ def checked_image(output):
     return output
 
 
-def geometry_edit(directory, source, args, use_adapter):
-    from .geometry import merge, project
+def edit_from_projection(directory, source, args, use_adapter):
+    from .geometry import merge, project_with_details
 
-    projected, mask = project(source.convert("RGB"), args["preset"])
-    args["reference_kind"] = "mask"
-    if use_adapter:
-        filled = adapter_edit(projected.copy(), args, mask.copy())
-    elif os.getenv("POV_IMAGE_PROVIDER") == "wanx":
-        filled = wanx_mask_edit(projected, mask, args["prompt"])
+    projection = project_with_details(source, args["preset"])
+    projected, mask = projection.image, projection.mask
+    args["projection"] = projection.metadata
+    if args["pipeline"] == "whole_frame":
+        args["reference_kind"] = "projection"
+        output = (adapter_edit(source, args, projected.copy()) if use_adapter
+                  else cloud_edit(source, projected, args["prompt"]))
     else:
-        filled = cloud_edit(projected, mask, args["prompt"])
-    output = merge(projected, mask, checked_image(filled))
+        args["reference_kind"] = "mask"
+        if use_adapter:
+            filled = adapter_edit(projected.copy(), args, mask.copy())
+        elif uses_legacy_mask(os.getenv("POV_IMAGE_PROVIDER"), os.getenv("POV_IMAGE_MODEL")):
+            filled = wanx_mask_edit(projected, mask, args["prompt"])
+        else:
+            filled = cloud_edit(projected, mask, args["prompt"])
+        output = merge(projected, mask, checked_image(filled))
     projected.save(directory / "projected.png", "PNG")
     mask.save(directory / "mask.png", "PNG")
+    if projection.observer is not None and projection.observer.getchannel("A").getbbox():
+        projection.observer.save(directory / "observer.png", "PNG")
     return output
 
 
@@ -233,8 +250,8 @@ def worker(directory):
             source = img.copy()
         ref_path = args.pop("reference_path")
         use_adapter = args.pop("model_source") == "adapter"
-        if args["pipeline"] == "geometry":
-            output = geometry_edit(directory, source, args, use_adapter)
+        if args["pipeline"] in PROJECTION_PIPELINES:
+            output = edit_from_projection(directory, source, args, use_adapter)
         else:
             args["reference_kind"] = "custom" if ref_path else ("preset" if args["method"] == "guided" else "none")
             guide = None

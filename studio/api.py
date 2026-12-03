@@ -17,9 +17,12 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .depth import model_available
+from .geometry import project_with_details
 from .jobs import Jobs
 from .plans import PRESETS, build_plan, catalog, guide_png
-from .provider import VENDORS, SessionModel, app_root, model_status
+from .provider import VENDORS, SessionModel, app_root, model_status, uses_legacy_mask
+from .shoulder import png_bytes, shoulder_png, with_observer
 from .store import MAX_BYTES, Store
 
 
@@ -27,10 +30,16 @@ class Plan(BaseModel):
     preset: Literal["right", "left", "first"] = "right"
     note: str = Field(default="", max_length=800)
     reference: str | None = None
+    masked_fill: bool = False
 
 
 class NewShot(Plan):
     source: str
+
+
+class ProjectionRequest(BaseModel):
+    source: str
+    preset: Literal["left", "right"]
 
 
 class Imported(NewShot):
@@ -60,7 +69,7 @@ def create_app(data=None, web=None):
         yield
         await asyncio.gather(*(jobs.cancel(key) for key in list(jobs.tasks)))
 
-    app = FastAPI(title="POV Shift Studio", version="1.0", lifespan=lifespan, docs_url="/api/docs")
+    app = FastAPI(title="POV Shift Studio", version="1.1", lifespan=lifespan, docs_url="/api/docs")
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost","127.0.0.1","testserver","[::1]"])
 
     @app.middleware("http")
@@ -101,7 +110,8 @@ def create_app(data=None, web=None):
         vendor = session.vendor if source == "session" else os.getenv("POV_IMAGE_PROVIDER", "qwen")
         return {"service":"pov-shift-studio", "presets":catalog(), "provider":name,
                 "model_source":source, "cloud_vendor": vendor if source in {"session","environment"} else None,
-                "vendors":VENDORS, "max_mb":16}
+                "vendors":VENDORS, "max_mb":16, "depth_ready":model_available(),
+                "legacy_mask":uses_legacy_mask(vendor, name)}
 
     @app.put("/api/config/model")
     async def configure_model(settings: SessionModel):
@@ -144,11 +154,22 @@ def create_app(data=None, web=None):
     def plan(p: Plan):
         if p.reference:
             store().asset(p.reference)
-        return build_plan(p.preset, p.note, bool(p.reference))
+        return build_plan(p.preset, p.note, bool(p.reference), masked_fill=p.masked_fill)
+
+    @app.post("/api/projections")
+    def preview_projection(p: ProjectionRequest):
+        if not model_available():
+            raise HTTPException(503, "请先安装本地深度模型。")
+        store().asset(p.source)
+        with Image.open(store().path(p.source)) as source:
+            projection = project_with_details(source, p.preset)
+        preview = (with_observer(projection.image, projection.observer)
+                   if projection.observer is not None else projection.image)
+        return Response(png_bytes(preview), media_type="image/png")
 
     @app.post("/api/shots", status_code=201)
     def make(p: NewShot):
-        plan = build_plan(p.preset, p.note, bool(p.reference))
+        plan = build_plan(p.preset, p.note, bool(p.reference), masked_fill=p.masked_fill)
         return view(store().create(p.source, p.reference, p.preset, p.note, **plan))
 
     @app.get("/api/shots")
@@ -161,6 +182,22 @@ def create_app(data=None, web=None):
     @app.get("/api/shots/{key}")
     def get_shot(key: str):
         return view(store().shot(key))
+
+    @app.get("/api/shots/{key}/shoulder.png")
+    def shoulder(key: str, download: bool = False):
+        shot = store().shot(key)
+        if shot["method"] != "guided" or shot["preset"] not in {"left", "right"} or shot["reference"]:
+            raise HTTPException(422, "虚拟肩膀仅用于内置左右肩机位。")
+        if shot["state"] != "succeeded" or not shot["result"]:
+            raise HTTPException(409, "请先生成镜头成片。")
+        if not shot["observer"]:
+            raise HTTPException(409, "这条记录没有肩部投影，请重新生成镜头。")
+        path, observer = (store().path(shot[field]) for field in ("result", "observer"))
+        if not path.is_file() or not observer.is_file():
+            raise HTTPException(404, "找不到镜头成片或肩部投影。")
+        filename = f'pov-{shot["preset"]}-shoulder.png'
+        headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if download else None
+        return Response(shoulder_png(path, observer), media_type="image/png", headers=headers)
 
     @app.post("/api/shots/{key}/generate", status_code=202)
     async def generate(key: str):

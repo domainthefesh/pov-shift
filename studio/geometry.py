@@ -1,34 +1,85 @@
-"""Reusable shoulder projection and mask-based composition for the Studio."""
+"""Studio camera reprojection and legacy mask-only composition."""
+
+from dataclasses import asdict, dataclass
 import math
 
 import numpy as np
 from PIL import Image, ImageOps
 
-from pov3d import heuristic_near, rasterize
+from pov3d import rasterize
+
+from .depth import estimate_near
+from .observer import render_observer
 
 
 MAX_EDGE = 1600
 SHOULDER_DIRECTION = {"right": 1, "left": -1}
 
 
-def project(source: Image.Image, preset: str) -> tuple[Image.Image, Image.Image]:
-    """Render the preset camera move and return projected RGB plus an L-mode hole mask."""
+@dataclass(frozen=True)
+class Pose:
+    x: float
+    up: float
+    back: float
+    yaw: float
+
+
+@dataclass(frozen=True)
+class Projection:
+    image: Image.Image
+    mask: Image.Image
+    observer: Image.Image
+    metadata: dict
+
+
+def _target_pose(near: np.ndarray, preset: str) -> Pose:
+    """Keep the horizontal center aimed at the distant content near the old viewing axis."""
+    height, width = near.shape
+    target_region = near[height // 5:max(height // 5 + 1, 3 * height // 5),
+                         2 * width // 5:max(2 * width // 5 + 1, 3 * width // 5)]
+    target_depth = 1.0 / (0.25 + 0.75 * float(np.percentile(target_region, 20)))
+    x = 0.29 * SHOULDER_DIRECTION[preset]
+    back = 0.30
+    return Pose(x=x, up=-0.045, back=back, yaw=math.degrees(math.atan2(x, target_depth + back)))
+
+
+def project_with_details(source: Image.Image, preset: str) -> Projection:
+    """Render the visible scene and a shared virtual observer through the same target camera."""
     if preset not in SHOULDER_DIRECTION:
         raise ValueError("几何重投影支持右肩后方和左肩后方机位。")
-    if not isinstance(source, Image.Image) or not all(source.size):
+    if not isinstance(source, Image.Image) or min(source.size) < 2:
         raise ValueError("请选择有效的原图。")
     image = ImageOps.exif_transpose(source).convert("RGB")
     image.thumbnail((MAX_EDGE, MAX_EDGE), Image.Resampling.LANCZOS)
     width, height = image.size
-    direction = SHOULDER_DIRECTION[preset]
     focal = 0.90 * width
+    near = estimate_near(image)
+    pose = _target_pose(near, preset)
     warped, holes = rasterize(
-        np.asarray(image), heuristic_near(width, height), focal, focal,
-        width / 2, height / 2, right=0.14 * direction, up=0.05, back=0.24,
-        depth_strength=0.85, yaw_deg=5.0 * direction,
+        np.asarray(image), near, focal, focal, width / 2, height / 2,
+        right=pose.x, up=pose.up, back=pose.back, yaw_deg=pose.yaw,
     )
     _interpolate_raster_gaps(warped, holes)
-    return Image.fromarray(warped), Image.fromarray(holes.astype(np.uint8) * 255)
+    foreground = render_observer(image.size, focal, **asdict(pose))
+    return Projection(
+        Image.fromarray(warped),
+        Image.fromarray(holes.astype(np.uint8) * 255),
+        foreground,
+        {
+            "depth": "depth-anything-v2-small",
+            "camera": asdict(pose),
+            "size": [width, height],
+            "focal_px": focal,
+            "hole_fraction": float(holes.mean()),
+            "observer_bounds": foreground.getchannel("A").getbbox(),
+        },
+    )
+
+
+def project(source: Image.Image, preset: str) -> tuple[Image.Image, Image.Image]:
+    """Render the camera and return the projected RGB image and L-mode hole mask."""
+    result = project_with_details(source, preset)
+    return result.image, result.mask
 
 
 def _interpolate_raster_gaps(warped: np.ndarray, holes: np.ndarray) -> None:

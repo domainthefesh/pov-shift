@@ -12,6 +12,7 @@ import {
   errorText,
   img,
   localTime,
+  pipelineDescriptions,
   pipelineLabels,
   pipelineOf,
   states,
@@ -147,7 +148,11 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
       (s) => s.parent === shot?.id && s.method === "direct",
     );
   const pipeline = shot ? pipelineOf(shot) : "guided";
-  const geometry = pipeline === "geometry";
+  const preferredVerdict = pipeline === "whole_frame"
+    ? "整图编辑更符合"
+    : pipeline === "geometry"
+      ? "蒙版补图更符合"
+      : "引导更符合";
   const methodLabel = pipelineLabels[pipeline];
   const [points, setPoints] = useState<Points>({}),
     [note, setNote] = useState(""),
@@ -293,11 +298,7 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
         </div>
         <div>
           <strong>{methodLabel}</strong>
-          <span>
-            {geometry
-              ? "先将场景重投影到目标机位，再用模型补全蒙版覆盖的区域。"
-              : "结合机位示意和完整编辑指令，约束朝向、场景保留和遮挡补全。"}
-          </span>
+          <span>{pipelineDescriptions[pipeline]}</span>
         </div>
       </div>
       {!shot ? (
@@ -414,7 +415,7 @@ export function Evaluation({ shots, target, config, refresh, notify }: Props) {
                       "无法判断",
                     ].map((v) => (
                       <option key={v} value={v}>
-                        {geometry && v === "引导更符合" ? "几何补图更符合" : v}
+                        {v === "引导更符合" ? preferredVerdict : v}
                       </option>
                     ))}
                   </select>

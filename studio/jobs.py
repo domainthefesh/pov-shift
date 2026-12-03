@@ -7,6 +7,7 @@ import sys
 import tempfile
 from time import monotonic
 
+from .plans import PROJECTION_PIPELINES
 from .provider import app_root, model_status, validate_pipeline
 
 
@@ -55,6 +56,8 @@ class Jobs:
                     folder = Path(tmp)
                     args = {field: shot[field] for field in ("preset", "method", "note", "prompt", "pipeline")}
                     args["model_source"] = model_source
+                    if model_source == "environment":
+                        env["POV_IMAGE_MODEL"] = shot["provider"]
                     args["source_path"] = str(self.store.path(shot["source"]))
                     args["reference_path"] = str(self.store.path(shot["reference"])) if shot["reference"] else None
                     (folder/"request.json").write_text(json.dumps(args), encoding="utf-8")
@@ -81,10 +84,15 @@ class Jobs:
                         raise ValueError(err.read_text(encoding="utf-8") if err.exists() else "模型进程异常退出。")
                     stem = f"pov-{key[:8]}"
                     paths = {"result": (folder / "result.png", f"{stem}.png")}
-                    if shot["pipeline"] == "geometry":
+                    if shot["pipeline"] in PROJECTION_PIPELINES:
                         paths.update({role: (folder / f"{role}.png", f"{stem}-{role}.png")
                                       for role in ("projected", "mask")})
-                    saving = asyncio.create_task(asyncio.to_thread(self.store.accept_outputs, paths))
+                        observer = folder / "observer.png"
+                        if observer.is_file():
+                            paths["observer"] = (observer, f"{stem}-observer.png")
+                    saving = asyncio.create_task(asyncio.to_thread(
+                        self.store.accept_outputs, paths, independent_result=shot["pipeline"] == "whole_frame",
+                    ))
                     try:
                         outputs = await asyncio.shield(saving)
                     except asyncio.CancelledError:
@@ -101,7 +109,7 @@ class Jobs:
             state, error = "failed", str(exc)[:800]
         finally:
             with self.store.connect() as db:
-                db.execute("""UPDATE shots SET state=?,result=?,projected=?,mask=?,error=?,elapsed=?
+                db.execute("""UPDATE shots SET state=?,result=?,projected=?,mask=?,observer=?,error=?,elapsed=?
                               WHERE id=?""",
                            (state, outputs.get("result"), outputs.get("projected"), outputs.get("mask"),
-                            error, round(monotonic()-start, 2), key))
+                            outputs.get("observer"), error, round(monotonic()-start, 2), key))

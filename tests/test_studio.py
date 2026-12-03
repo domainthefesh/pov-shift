@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageChops
 
 from studio.api import create_app
 from studio.provider import BEIJING_ENDPOINT, cloud_edit
@@ -42,8 +42,11 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(r.status_code,201)
         return r.json()["id"]
 
-    def shot(self, ref=None):
-        r = self.client.post("/api/shots",json={"source":self.source,"reference":ref,"preset":"left","note":"保留门"})
+    def shot(self, ref=None, *, preset="left", masked_fill=False):
+        r = self.client.post("/api/shots", json={
+            "source": self.source, "reference": ref, "preset": preset,
+            "note": "保留门", "masked_fill": masked_fill,
+        })
         self.assertEqual(r.status_code,201)
         return r.json()["id"]
 
@@ -90,7 +93,7 @@ class StudioTests(unittest.TestCase):
             observed.update(env)
             request = (folder/"request.json").read_text(encoding="utf-8")
             self.assertNotIn(secret, request)
-            self.assertEqual(json.loads(request)["pipeline"], "geometry")
+            self.assertEqual(json.loads(request)["pipeline"], "whole_frame")
             (folder/"result.png").write_bytes(png("red"))
             (folder/"projected.png").write_bytes(png("blue"))
             (folder/"mask.png").write_bytes(png("white"))
@@ -109,21 +112,76 @@ class StudioTests(unittest.TestCase):
         with TestClient(create_app(self.root/"db")) as reopened:
             self.assertIsNone(reopened.get("/api/config").json()["provider"])
 
+    def test_virtual_shoulder_uses_the_projection_saved_by_the_worker(self):
+        self.adapter.write_text(
+            "from PIL import Image\n"
+            "def render_view(image, instruction, reference):\n"
+            "    assert instruction['projection']['depth'] == 'depth-anything-v2-small'\n"
+            "    assert reference.size == image.size\n"
+            "    return Image.new('RGB', image.size, 'green')\n", encoding="utf-8")
+        for preset in ("right", "left"):
+            key = self.shot(preset=preset)
+            response = self.client.post("/api/projections", json={"source": self.source, "preset": preset})
+            self.assertEqual(response.status_code, 200, response.text[:160] if not response.is_success else "")
+            self.assertEqual(self.client.post(f"/api/shots/{key}/generate").status_code, 202)
+            shot = self.wait(key)
+            self.assertEqual(shot["state"], "succeeded", shot["error"])
+            self.assertTrue(shot["observer"])
+            clean = self.client.get(f'/api/assets/{shot["result"]}').content
+            route = f"/api/shots/{key}/shoulder.png"
+            output = self.client.get(route, params={"download": True})
+            self.assertEqual(output.status_code, 200, output.text[:160] if not output.is_success else "")
+            self.assertEqual(output.headers["Content-Disposition"],
+                             f'attachment; filename="pov-{preset}-shoulder.png"')
+            with Image.open(BytesIO(clean)) as frame, Image.open(BytesIO(output.content)) as annotated:
+                bounds = ImageChops.difference(frame, annotated).getbbox()
+                self.assertEqual(annotated.size, frame.size)
+                self.assertIsNotNone(bounds)
+                if preset == "right":
+                    self.assertLess(bounds[2], frame.width / 2)
+                else:
+                    self.assertGreater(bounds[0], frame.width / 2)
+            self.assertEqual(self.client.get(f'/api/assets/{shot["result"]}').content, clean)
+        imported = self.client.post("/api/comparisons/import", json={
+            "source": self.source, "preset": "left", "guided": self.source, "direct": self.ref,
+        }).json()
+        self.assertEqual(self.client.get(f'/api/shots/{imported["id"]}/shoulder.png').status_code, 409)
+
+    def test_virtual_shoulder_rejects_draft_first_person_and_direct_comparison(self):
+        draft = self.shot(preset="right")
+        self.assertEqual(self.client.get(f"/api/shots/{draft}/shoulder.png").status_code, 409)
+        custom = self.shot(self.ref, preset="right")
+        self.assertEqual(self.client.get(f"/api/shots/{custom}/shoulder.png").status_code, 422)
+        completed = self.client.post("/api/comparisons/import", json={
+            "source": self.source, "preset": "first", "guided": self.source, "direct": self.ref,
+        }).json()
+        self.assertEqual(self.client.get(f'/api/shots/{completed["id"]}/shoulder.png').status_code, 422)
+        direct = next(shot for shot in self.client.get("/api/shots").json() if shot["parent"] == completed["id"])
+        self.assertEqual(self.client.get(f'/api/shots/{direct["id"]}/shoulder.png').status_code, 422)
+
     def test_multiple_editing_protocols(self):
         from studio.provider import SessionModel, jpeg_bytes
         source = Image.new("RGB", (36, 32), "blue")
         guide = Image.new("RGB", (24, 16), "red")
         encoded = base64.b64encode(png("green")).decode()
-        for vendor, model in (("openai", "gpt-image-2"), ("gemini", "gemini-3.1-flash-image")):
+        for vendor, model in (("openai", "gpt-image-2"), ("gemini", "gemini-3.1-flash-image"),
+                              ("qwen", "qwen-image-2.0"), ("wanx", "wan2.7-image")):
             settings = {"vendor": vendor, "model": model, "api_key": "fixture-token"}
             self.assertEqual(self.client.put("/api/config/model", json=settings).json()["cloud_vendor"], vendor)
             with patch.dict(os.environ, SessionModel(**settings).worker_env()), patch("studio.provider.httpx.Client") as factory:
                 http = factory.return_value.__enter__.return_value
                 reply = http.post.return_value
                 reply.is_success = True
-                reply.json.return_value = ({"data": [{"b64_json": encoded}]} if vendor == "openai" else
-                    {"steps": [{"type": "model_thought", "content": []},
-                               {"type": "model_output", "content": [{"type": "image", "data": encoded}]}]})
+                if vendor == "openai":
+                    reply.json.return_value = {"data": [{"b64_json": encoded}]}
+                elif vendor == "gemini":
+                    reply.json.return_value = {"steps": [{"type": "model_thought", "content": []},
+                        {"type": "model_output", "content": [{"type": "image", "data": encoded}]}]}
+                else:
+                    reply.json.return_value = {"output": {"choices": [{"message": {
+                        "content": [{"image": "https://provider.example/image.png"}]}}]}}
+                    http.get.return_value.is_success = True
+                    http.get.return_value.content = png("green")
                 for ref in (guide, None):
                     output = cloud_edit(source, ref, "调整机位")
                     self.assertEqual(output.size, (48, 32))
@@ -134,14 +192,22 @@ class StudioTests(unittest.TestCase):
                         self.assertEqual(args["headers"]["Authorization"], "Bearer fixture-token")
                         self.assertEqual(args["data"]["prompt"], "调整机位")
                         self.assertEqual([value[1] for field, value in args["files"] if field == "image[]"], expected)
-                    else:
+                    elif vendor == "gemini":
                         self.assertEqual(http.post.call_args.args[0], "https://generativelanguage.googleapis.com/v1beta/interactions")
                         self.assertEqual(args["headers"]["x-goog-api-key"], "fixture-token")
                         inputs = args["json"]["input"]
                         self.assertEqual(inputs[-1], {"type": "text", "text": "调整机位"})
                         self.assertEqual([base64.b64decode(i["data"]) for i in inputs[:-1]], expected)
+                    else:
+                        self.assertEqual(http.post.call_args.args[0], BEIJING_ENDPOINT)
+                        self.assertEqual(args["headers"]["Authorization"], "Bearer fixture-token")
+                        self.assertEqual(args["json"]["model"], model)
+                        inputs = args["json"]["input"]["messages"][0]["content"]
+                        self.assertEqual(inputs[-1], {"text": "调整机位"})
+                        self.assertEqual([base64.b64decode(i["image"].split(",")[1]) for i in inputs[:-1]], expected)
+                        self.assertEqual("prompt_extend" in args["json"]["parameters"], vendor == "qwen")
                 reply.json.return_value = {}
-                with self.assertRaisesRegex(ValueError, "没有返回结果图"):
+                with self.assertRaisesRegex(ValueError, "没有返回.*结果图"):
                     cloud_edit(source, None, "调整机位")
 
         invalid = self.client.put("/api/config/model", json={**settings, "vendor": "openai"})
@@ -163,6 +229,56 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/config").json()["model_source"], "adapter")
             self.assertEqual(self.client.put("/api/config/model", json={"api_key": "test-session"}).status_code, 409)
 
+    def test_whole_frame_shots_pass_original_and_directional_projection(self):
+        self.adapter.write_text(
+            "from PIL import Image\n"
+            "def render_view(image, instruction, reference):\n"
+            "    assert instruction['pipeline'] == 'whole_frame'\n"
+            "    assert instruction['reference_kind'] == 'projection'\n"
+            "    assert image.getpixel((0, 0)) == (0, 0, 255)\n"
+            "    assert reference.mode == 'RGB' and reference.tobytes() != image.tobytes()\n"
+            "    name = {'left':'左肩后方', 'right':'右肩后方'}[instruction['preset']]\n"
+            "    assert name in instruction['prompt'] and '保留门' in instruction['prompt']\n"
+            "    reference.paste('yellow', (0, 0, *reference.size))\n"
+            "    return Image.new('RGB', (80, 52), 'red')\n",
+            encoding="utf-8",
+        )
+        projections = {}
+        for preset in ("left", "right"):
+            with self.subTest(preset=preset):
+                preview = self.client.post("/api/plan", json={"preset": preset, "note": "保留门"}).json()
+                key = self.shot(preset=preset)
+                draft = self.client.get(f"/api/shots/{key}").json()
+                self.assertEqual((draft["pipeline"], draft["prompt"]), (preview["pipeline"], preview["prompt"]))
+                self.assertEqual(draft["pipeline"], "whole_frame")
+                self.assertEqual(self.client.post(f"/api/shots/{key}/generate").status_code, 202)
+                shot = self.wait(key)
+                self.assertEqual(shot["state"], "succeeded", shot["error"])
+                images = {}
+                for role in ("projected", "mask", "result"):
+                    reply = self.client.get(f"/api/assets/{shot[role]}")
+                    self.assertEqual(reply.status_code, 200)
+                    with Image.open(BytesIO(reply.content)) as image:
+                        images[role] = image.copy()
+                projections[preset] = images["projected"].tobytes()
+                self.assertEqual(images["projected"].size, images["mask"].size)
+                self.assertEqual(images["mask"].getextrema(), (0, 255))
+                self.assertTrue(all(color in {(0, 0, 0), (0, 0, 255)}
+                                    for _, color in images["projected"].getcolors()))
+                self.assertEqual(images["result"].size, (80, 52))
+                self.assertEqual(images["result"].getcolors(), [(80 * 52, (255, 0, 0))])
+        self.assertEqual(set(projections), {"left", "right"})
+        self.assertNotEqual(projections["left"], projections["right"])
+
+    def test_masked_fill_requires_a_builtin_shoulder_preset(self):
+        for body in ({"preset": "first"}, {"preset": "right", "reference": self.ref}):
+            options = {**body, "masked_fill": True}
+            self.assertEqual(self.client.post("/api/plan", json=options).status_code, 422)
+            self.assertEqual(self.client.post("/api/shots", json={**options, "source": self.source}).status_code, 422)
+        guided = self.client.post("/api/plan", json={"preset": "first"}).json()
+        self.assertEqual(guided["pipeline"], "guided")
+        self.assertIn("主要人物的眼位", guided["prompt"])
+
     def test_geometry_job_locks_pixels_and_keeps_baseline_direct(self):
         self.adapter.write_text(
             "from PIL import Image\n"
@@ -176,8 +292,10 @@ class StudioTests(unittest.TestCase):
             "    image.paste('yellow', (0, 0, *image.size))\n"
             "    return Image.new('RGB', image.size, 'red')\n",
             encoding="utf-8")
-        preview = self.client.post("/api/plan", json={"preset": "left", "note": "保留门"}).json()
-        key = self.shot()
+        preview = self.client.post("/api/plan", json={
+            "preset": "left", "note": "保留门", "masked_fill": True,
+        }).json()
+        key = self.shot(masked_fill=True)
         draft = self.client.get(f"/api/shots/{key}").json()
         self.assertEqual((draft["pipeline"], draft["prompt"]), (preview["pipeline"], preview["prompt"]))
         self.assertEqual(preview["pipeline"], "geometry")
@@ -237,12 +355,18 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(shot["pipeline"], "guided")
             reply = self.client.post(f"/api/shots/{shot['id']}/generate")
             self.assertEqual(reply.status_code, 422, reply.text)
-            self.assertIn("第一人称、自定义机位", reply.json()["detail"])
+            self.assertIn("第一人称和自定义机位", reply.json()["detail"])
             self.assertEqual(self.client.get(f"/api/shots/{shot['id']}").json()["state"], "draft")
+        default_shot = self.shot(preset="right")
+        reply = self.client.post(f"/api/shots/{default_shot}/generate")
+        self.assertEqual(reply.status_code, 422)
+        self.assertIn("整图编辑", reply.json()["detail"])
+        legacy_shot = self.shot(preset="right", masked_fill=True)
+        self.assertEqual(self.client.get(f"/api/shots/{legacy_shot}").json()["pipeline"], "geometry")
         source = Image.new("RGB", (48, 32), "blue")
         mask = Image.new("L", source.size)
         mask.paste(255, (0, 0, 24, 32))
-        with patch.dict(os.environ, {"POV_IMAGE_PROVIDER": "wanx"}), \
+        with patch.dict(os.environ, {"POV_IMAGE_PROVIDER": "wanx", "POV_IMAGE_MODEL": WANX_MODEL}), \
              patch("outpaint.request_json", return_value={"output": {"task_id": "test"}}) as request, \
              patch("outpaint.poll_result", return_value="https://example.invalid/image.png") as poll, \
              patch("outpaint.download", return_value=source) as download:
