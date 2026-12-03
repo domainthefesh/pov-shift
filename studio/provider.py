@@ -14,18 +14,21 @@ from .plans import guide_image
 
 
 DEFAULT_MODEL = "qwen-image-2.0"
+WANX_MODEL = "wanx2.1-imageedit"
 BEIJING_ENDPOINT = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 
 
 VENDORS = {
     "qwen": {"name": "阿里云百炼", "models": [DEFAULT_MODEL, "qwen-image-2.0-pro"],
              "keys_url": "https://help.aliyun.com/zh/model-studio/get-api-key", "key_label": "百炼 API Key（北京）"},
+    "wanx": {"name": "阿里云百炼（万相）", "models": [WANX_MODEL],
+             "keys_url": "https://help.aliyun.com/zh/model-studio/get-api-key", "key_label": "百炼 API Key（北京）"},
     "openai": {"name": "OpenAI", "models": ["gpt-image-2"],
                "keys_url": "https://platform.openai.com/api-keys", "key_label": "OpenAI API Key"},
     "gemini": {"name": "Google Gemini", "models": ["gemini-3.1-flash-image", "gemini-3-pro-image"],
                "keys_url": "https://aistudio.google.com/apikey", "key_label": "Gemini API Key"},
 }
-KEY_ENV = {"qwen": "DASHSCOPE_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
+KEY_ENV = {"qwen": "DASHSCOPE_API_KEY", "wanx": "DASHSCOPE_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
 
 
 class SessionModel(BaseModel):
@@ -61,6 +64,15 @@ def model_status(session=None):
     if vendor in VENDORS and os.getenv(KEY_ENV[vendor]):
         return "environment", os.getenv("POV_IMAGE_MODEL") or VENDORS[vendor]["models"][0]
     return None, None
+
+
+def validate_pipeline(vendor, model, pipeline, custom):
+    if vendor != "wanx":
+        return
+    if model != WANX_MODEL:
+        raise ValueError(f"万相编辑仅支持模型 {WANX_MODEL}。")
+    if pipeline == "guided" or custom:
+        raise ValueError("万相支持左右越肩的几何补全。第一人称、自定义机位和旧版参考图任务请选择千问、OpenAI 或 Gemini。")
 
 
 def jpeg_bytes(image):
@@ -126,9 +138,47 @@ def gemini_edit(client, images, model, key, prompt):
     raise ValueError("Gemini 没有返回结果图，请检查输入图片或调整指令。")
 
 
+def wanx_input_size(image):
+    shortest, longest = min(image.size), max(image.size)
+    scale = min(max(512 / shortest, min(1, 2048 / longest)), 4096 / longest)
+    size = tuple(round(side * scale) for side in image.size)
+    if min(size) < 512:
+        raise ValueError("图片长宽比超出万相支持范围，请使用长宽比不超过 8:1 的图片。")
+    return size
+
+
+def wanx_plain_edit(source, prompt):
+    import outpaint
+
+    image = source.convert("RGB").resize(wanx_input_size(source), Image.Resampling.LANCZOS)
+    payload = {
+        "model": WANX_MODEL,
+        "input": {"function": "description_edit", "prompt": prompt, "base_image_url": outpaint.data_uri(image)},
+        "parameters": {"n": 1, "watermark": False},
+    }
+    reply = outpaint.request_json(outpaint.ENDPOINT, "POST", payload, extra_headers={"X-DashScope-Async": "enable"})
+    task = (reply.get("output") or {}).get("task_id")
+    if not task:
+        raise ValueError("万相未返回任务编号，请检查密钥、权限与可用额度。")
+    return outpaint.download(outpaint.poll_result(task))
+
+
+def wanx_mask_edit(projected, mask, prompt):
+    import numpy as np
+    from pov3d import fill_wanx
+
+    size = wanx_input_size(projected)
+    base = projected.resize(size, Image.Resampling.LANCZOS)
+    region = mask.resize(size, Image.Resampling.NEAREST)
+    return Image.fromarray(fill_wanx(np.asarray(base), np.asarray(region) > 0, prompt=prompt))
+
+
 def cloud_edit(source, guide, prompt):
     vendor = os.getenv("POV_IMAGE_PROVIDER", "qwen")
     model = os.getenv("POV_IMAGE_MODEL") or VENDORS[vendor]["models"][0]
+    if vendor == "wanx":
+        validate_pipeline(vendor, model, "direct", guide is not None)
+        return wanx_plain_edit(source, prompt)
     images = [jpeg_bytes(guide), jpeg_bytes(source)] if guide is not None else [jpeg_bytes(source)]
     editors = {"qwen": qwen_edit, "openai": openai_edit, "gemini": gemini_edit}
     with httpx.Client(timeout=120) as client:
@@ -139,37 +189,63 @@ def cloud_edit(source, guide, prompt):
         return result.copy()
 
 
+def adapter_edit(source, args, reference):
+    adapter = adapter_path()
+    if not adapter.is_file():
+        raise ValueError("未找到本任务选用的团队适配器。")
+    spec = importlib.util.spec_from_file_location("pov_shift_model", adapter)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(adapter.parent))
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    if not callable(getattr(module, "render_view", None)):
+        raise ValueError("适配器需要实现 render_view(image, instruction, reference)。")
+    return module.render_view(source, args, reference)
+
+
+def checked_image(output):
+    if not isinstance(output, Image.Image) or output.width * output.height > 24_000_000:
+        raise ValueError("模型未返回有效尺寸的 PIL 图像。")
+    return output
+
+
+def geometry_edit(directory, source, args, use_adapter):
+    from .geometry import merge, project
+
+    projected, mask = project(source.convert("RGB"), args["preset"])
+    args["reference_kind"] = "mask"
+    if use_adapter:
+        filled = adapter_edit(projected.copy(), args, mask.copy())
+    elif os.getenv("POV_IMAGE_PROVIDER") == "wanx":
+        filled = wanx_mask_edit(projected, mask, args["prompt"])
+    else:
+        filled = cloud_edit(projected, mask, args["prompt"])
+    output = merge(projected, mask, checked_image(filled))
+    projected.save(directory / "projected.png", "PNG")
+    mask.save(directory / "mask.png", "PNG")
+    return output
+
+
 def worker(directory):
     try:
         args = json.loads((directory / "request.json").read_text(encoding="utf-8"))
         with Image.open(args.pop("source_path")) as img:
             source = img.copy()
         ref_path = args.pop("reference_path")
-        args["reference_kind"] = "custom" if ref_path else ("preset" if args["method"] == "guided" else "none")
-        if ref_path:
-            args["preset"] = None
-        guide = None
-        if ref_path:
-            with Image.open(ref_path) as img:
-                guide = img.copy()
-        elif args["method"] == "guided":
-            guide = guide_image(args["preset"])
-        adapter = adapter_path()
-        cloud_only = args.pop("cloud_only", False)
-        if not cloud_only and adapter.is_file():
-            spec = importlib.util.spec_from_file_location("pov_shift_model", adapter)
-            module = importlib.util.module_from_spec(spec)
-            sys.path.insert(0, str(adapter.parent))
-            sys.modules[spec.name] = module
-            spec.loader.exec_module(module)
-            if not callable(getattr(module, "render_view", None)):
-                raise ValueError("适配器需要实现 render_view(image, instruction, reference)，以接收文字与机位图。")
-            output = module.render_view(source, args, guide)
+        use_adapter = args.pop("model_source") == "adapter"
+        if args["pipeline"] == "geometry":
+            output = geometry_edit(directory, source, args, use_adapter)
         else:
-            output = cloud_edit(source, guide, args["prompt"])
-        if not isinstance(output, Image.Image) or output.width * output.height > 24_000_000:
-            raise ValueError("模型未返回有效尺寸的 PIL 图像。")
-        output.save(directory / "result.png", "PNG")
+            args["reference_kind"] = "custom" if ref_path else ("preset" if args["method"] == "guided" else "none")
+            guide = None
+            if ref_path:
+                args["preset"] = None
+                with Image.open(ref_path) as img:
+                    guide = img.copy()
+            elif args["method"] == "guided":
+                guide = guide_image(args["preset"])
+            output = adapter_edit(source, args, guide) if use_adapter else cloud_edit(source, guide, args["prompt"])
+        checked_image(output).save(directory / "result.png", "PNG")
         return 0
     except Exception as exc:
         (directory / "error.txt").write_text(str(exc)[:800] or type(exc).__name__, encoding="utf-8")

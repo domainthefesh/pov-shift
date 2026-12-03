@@ -22,13 +22,24 @@ import {
   busy,
   img,
   errorText,
+  pipelineLabels,
+  pipelineOf,
   states,
   upload,
   type Asset,
   type Camera,
   type Config,
+  type Pipeline,
   type Shot,
 } from "./api";
+
+type Display = "source" | "result" | "compare" | "projected" | "mask";
+
+const resultTabs = [
+  { view: "source", label: "原图" },
+  { view: "result", label: "结果" },
+  { view: "compare", label: "对照" },
+] as const;
 
 type Props = {
   config: Config;
@@ -99,15 +110,23 @@ export function Workspace({
   const [preset, setPreset] = useState<Camera>("right"),
     [note, setNote] = useState(""),
     [id, setId] = useState("");
-  const [view, setView] = useState<"source" | "result" | "compare">("source"),
+  const [view, setView] = useState<Display>("source"),
     [split, setSplit] = useState(50);
   const [working, setWorking] = useState(false),
     [drag, setDrag] = useState(false),
-    [prompt, setPrompt] = useState(""),
+    [plan, setPlan] = useState<{ prompt: string; pipeline: Pipeline } | null>(null),
+    [planError, setPlanError] = useState(false),
     [details, setDetails] = useState(false);
   const [large, setLarge] = useState(false);
   const active = shots.find((s) => s.id === id);
   const locked = working || busy(active);
+  const reusable = active && ["draft", "failed", "cancelled"].includes(active.state);
+  const formPipeline = custom || preset === "first" ? "guided" : "geometry";
+  const nextPipeline = reusable ? pipelineOf(active) : formPipeline;
+  const currentPipeline = active ? pipelineOf(active) : (plan?.pipeline ?? formPipeline);
+  const unsupported = config.cloud_vendor === "wanx" && nextPipeline === "guided";
+  const projected = active?.projected;
+  const mask = active?.mask;
   const hydrate = (s: Shot | null) => {
     setSource(s ? { id: s.source, name: s.source_name } : null);
     setRef(s?.reference ? { id: s.reference, name: "已保存的机位图" } : null);
@@ -138,17 +157,20 @@ export function Workspace({
   }, [active?.id, active?.state]);
   useEffect(() => {
     let dead = false;
+    setPlan(null);
+    setPlanError(false);
+    if (custom && !reference) return;
     const t = setTimeout(() => {
-      api<{ prompt: string }>("/plan", "POST", {
+      api<{ prompt: string; pipeline: Pipeline }>("/plan", "POST", {
         preset,
         note,
         reference: custom ? reference?.id : null,
       })
         .then((x) => {
-          if (!dead) setPrompt(x.prompt);
+          if (!dead) setPlan(x);
         })
         .catch(() => {
-          if (!dead) setPrompt("暂时无法读取模型指令。");
+          if (!dead) setPlanError(true);
         });
     }, 150);
     return () => {
@@ -185,14 +207,11 @@ export function Workspace({
   }
   const canSave = source && (!custom || reference) && !locked;
   async function submit(generate: boolean) {
-    if (!canSave || !source) return;
+    if (!canSave || !source || (generate && (!config.provider || unsupported))) return;
     setWorking(true);
     try {
       let shot = active;
-      if (
-        !shot ||
-        (!["draft", "failed", "cancelled"].includes(shot.state) && generate)
-      ) {
+      if (!shot || (!reusable && generate)) {
         shot = await api<Shot>("/shots", "POST", {
           source: source.id,
           reference: custom ? reference?.id : null,
@@ -248,7 +267,9 @@ export function Workspace({
           <LoaderCircle className={busy(active) ? "spin" : ""} />
           <strong>
             {busy(active)
-              ? "模型正在生成视角"
+              ? currentPipeline === "geometry"
+                ? "正在重投影和补图"
+                : "模型正在生成视角"
               : active?.state === "failed"
                 ? "生成失败"
                 : "等待结果"}
@@ -256,15 +277,15 @@ export function Workspace({
           {active?.error && <span>{active.error}</span>}
         </div>
       );
-    return (
-      <img
-        className="scene"
-        src={img(
-          view === "result" && active?.result ? active.result : source.id,
-        )}
-        alt={view === "source" ? "输入的原始场景" : "生成的新视角"}
-      />
-    );
+    const image =
+      view === "projected" && projected
+        ? { id: projected, alt: "几何重投影底图" }
+        : view === "mask" && mask
+          ? { id: mask, alt: "待补区域蒙版" }
+          : view === "result" && active?.result
+            ? { id: active.result, alt: "生成的新视角" }
+            : { id: source.id, alt: "输入的原始场景" };
+    return <img className="scene" src={img(image.id)} alt={image.alt} />;
   }
   return (
     <div className="content">
@@ -283,14 +304,14 @@ export function Workspace({
                 画面监看
               </h2>
               <div className="seg">
-                {(["source", "result", "compare"] as const).map((v, i) => (
+                {resultTabs.map(({ view: tab, label }) => (
                   <button
-                    key={v}
-                    aria-pressed={view === v}
-                    disabled={v !== "source" && !active?.result}
-                    onClick={() => setView(v)}
+                    key={tab}
+                    aria-pressed={view === tab}
+                    disabled={tab !== "source" && !active?.result}
+                    onClick={() => setView(tab)}
                   >
-                    {["原图", "结果", "对照"][i]}
+                    {label}
                   </button>
                 ))}
               </div>
@@ -334,6 +355,33 @@ export function Workspace({
                 </>
               )}
             </div>
+            {(projected || mask) && (
+              <div className="stage-tools">
+                <div className="seg" role="group" aria-label="几何处理预览">
+                  {projected && (
+                    <button
+                      type="button"
+                      aria-pressed={view === "projected"}
+                      onClick={() => setView("projected")}
+                    >
+                      几何底图
+                    </button>
+                  )}
+                  {mask && (
+                    <button
+                      type="button"
+                      aria-pressed={view === "mask"}
+                      onClick={() => setView("mask")}
+                    >
+                      待补蒙版
+                    </button>
+                  )}
+                </div>
+                {view === "mask" && (
+                  <span className="hint">白色区域交给模型补图，黑色区域保留底图。</span>
+                )}
+              </div>
+            )}
             <div className="monitor-foot">
               <span>
                 <FileImage size={14} />
@@ -375,19 +423,23 @@ export function Workspace({
                 <p>
                   {custom && !reference
                     ? "选择自定义机位图后，将在这里显示对应的模型指令。"
-                    : prompt}
+                    : (active?.prompt ?? plan?.prompt ?? (planError ? "暂时无法读取模型指令。" : ""))}
                 </p>
-                <small>
-                  输入材料 · 场景原图 +{" "}
-                  {custom ? "自定义机位图" : "内置机位示意图"} + 文字指令
-                </small>
+                {currentPipeline === "geometry" ? (
+                  <small>补图输入 · 几何底图 + 待补蒙版 + 文字指令</small>
+                ) : (
+                  <small>
+                    模型输入 · 场景原图 +{" "}
+                    {custom ? "自定义机位图" : "内置机位示意图"} + 文字指令
+                  </small>
+                )}
               </div>
             )}
           </div>
           {active && (
             <div className="run-info">
               <span>
-                {states[active.state]}
+                {states[active.state]} · {pipelineLabels[currentPipeline]}
                 {active.elapsed != null ? " · " + active.elapsed + " 秒" : ""}
               </span>
               {active.error && <span role="alert">{active.error}</span>}
@@ -506,6 +558,14 @@ export function Workspace({
                 </figure>
               </>
             )}
+            <p className="pipeline-summary">
+              <strong>{pipelineLabels[nextPipeline]}</strong>
+              <span>
+                {nextPipeline === "geometry"
+                  ? "先按新机位重投影，再用大模型补全空缺。"
+                  : "将原图、机位参考和文字指令交给大模型编辑。"}
+              </span>
+            </p>
             <label className="field" htmlFor="direction">
               补充说明 <small>选填</small>
             </label>
@@ -522,7 +582,8 @@ export function Workspace({
             />
             <button
               className="primary generate"
-              disabled={!canSave || !config.provider}
+              disabled={!canSave || !config.provider || unsupported}
+              aria-describedby={unsupported ? "pipeline-compatibility" : undefined}
               onClick={() => void submit(true)}
             >
               {locked ? (
@@ -540,6 +601,22 @@ export function Workspace({
               <Save size={15} />
               保存镜头方案
             </button>
+            {unsupported && (
+              <small className="hint" id="pipeline-compatibility">
+                当前万相补图支持几何重投影。
+                {reusable && formPipeline === "geometry"
+                  ? "请新建左肩或右肩镜头，或"
+                  : "请选择内置左肩或右肩机位，或"}
+                <button
+                  type="button"
+                  className="configure-link"
+                  aria-haspopup="dialog"
+                  onClick={onConfigure}
+                >
+                  更换模型
+                </button>。
+              </small>
+            )}
             {!config.provider && (
               <small className="hint">
                 <button type="button" className="configure-link" aria-haspopup="dialog" onClick={onConfigure}>配置模型</button>

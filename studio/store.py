@@ -31,9 +31,18 @@ class Store:
                     reference TEXT REFERENCES assets(id), preset TEXT NOT NULL, note TEXT NOT NULL,
                     prompt TEXT NOT NULL, method TEXT NOT NULL, parent TEXT REFERENCES shots(id),
                     state TEXT NOT NULL, result TEXT REFERENCES assets(id), error TEXT,
-                    provider TEXT, elapsed REAL, created TEXT NOT NULL, review TEXT);
+                    provider TEXT, elapsed REAL, created TEXT NOT NULL, review TEXT,
+                    pipeline TEXT NOT NULL DEFAULT 'guided',
+                    projected TEXT REFERENCES assets(id), mask TEXT REFERENCES assets(id));
                 CREATE INDEX IF NOT EXISTS shot_parent ON shots(parent);
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(shots)")}
+            if "pipeline" not in columns:
+                db.execute("ALTER TABLE shots ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'guided'")
+            db.execute("UPDATE shots SET pipeline='direct' WHERE method='direct' AND pipeline='guided'")
+            for name in ("projected", "mask"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE shots ADD COLUMN {name} TEXT REFERENCES assets(id)")
             db.execute("UPDATE shots SET state='failed', error='服务曾重启，请重试。' WHERE state IN ('running','queued')")
 
     @contextmanager
@@ -80,22 +89,26 @@ class Store:
     def path(self, key):
         return self.files / f"{key}.png"
 
-    def accept_output(self, path, name):
-        """Store the PNG already encoded by the model worker, preserving its full resolution."""
-        with Image.open(path) as image:
-            if image.format != "PNG" or image.width * image.height > MAX_PIXELS:
-                raise ValueError("模型输出的 PNG 尺寸或格式不受支持。")
-            size = image.size
-        key = uuid4().hex
-        destination = self.path(key)
+    def accept_outputs(self, outputs):
+        """Store all PNGs from a worker as a group at full resolution."""
+        keys = {}
+        size = None
         try:
-            shutil.copyfile(path, destination)
             with self.connect() as db:
-                db.execute("INSERT INTO assets VALUES(?,?,?,?)", (key, name, *size))
+                for role, (path, name) in outputs.items():
+                    with Image.open(path) as image:
+                        if (image.format != "PNG" or image.width * image.height > MAX_PIXELS or
+                                (size is not None and image.size != size)):
+                            raise ValueError("模型成片和几何中间图必须是尺寸一致的 PNG。")
+                        size = image.size
+                    key = keys[role] = uuid4().hex
+                    shutil.copyfile(path, self.path(key))
+                    db.execute("INSERT INTO assets VALUES(?,?,?,?)", (key, name, *size))
         except Exception:
-            destination.unlink(missing_ok=True)
+            for key in keys.values():
+                self.path(key).unlink(missing_ok=True)
             raise
-        return key
+        return keys
 
     def shot(self, key):
         with self.connect() as db:
@@ -104,15 +117,16 @@ class Store:
             raise KeyError("找不到该镜头")
         return dict(row)
 
-    def create(self, source, reference, preset, note, prompt, method="guided", parent=None):
+    def create(self, source, reference, preset, note, prompt, method="guided", parent=None,
+               *, pipeline="guided"):
         self.asset(source)
         if reference:
             self.asset(reference)
         key = uuid4().hex
         with self.connect() as db:
-            db.execute("""INSERT INTO shots(id,source,reference,preset,note,prompt,method,parent,state,created)
-                          VALUES(?,?,?,?,?,?,?,?,'draft',?)""",
-                       (key, source, reference, preset, note, prompt, method, parent, now()))
+            db.execute("""INSERT INTO shots(id,source,reference,preset,note,prompt,method,parent,state,created,pipeline)
+                          VALUES(?,?,?,?,?,?,?,?,'draft',?,?)""",
+                       (key, source, reference, preset, note, prompt, method, parent, now(), pipeline))
         return self.shot(key)
 
     def import_pair(self, source, preset, note, guided_result, direct_result):
@@ -120,8 +134,8 @@ class Store:
             self.asset(key)
         guided, direct = uuid4().hex, uuid4().hex
         with self.connect() as db:
-            db.executemany("""INSERT INTO shots(id,source,preset,note,prompt,method,parent,state,result,provider,created)
-                              VALUES(?,?,?,?,'外部真实输出，提示词未记录。',?,?,'succeeded',?,'外部导入',?)""",
-                           [(guided,source,preset,note,"guided",None,guided_result,now()),
-                            (direct,source,preset,note,"direct",guided,direct_result,now())])
+            db.executemany("""INSERT INTO shots(id,source,preset,note,prompt,method,parent,state,result,provider,created,pipeline)
+                              VALUES(?,?,?,?,'外部真实输出，提示词未记录。',?,?,'succeeded',?,'外部导入',?,?)""",
+                           [(guided,source,preset,note,"guided",None,guided_result,now(),"guided"),
+                            (direct,source,preset,note,"direct",guided,direct_result,now(),"direct")])
         return self.shot(guided)

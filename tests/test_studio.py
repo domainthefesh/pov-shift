@@ -1,5 +1,7 @@
 import base64
+import json
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -86,8 +88,12 @@ class StudioTests(unittest.TestCase):
         def simulate_worker(command, *, env, **kwargs):
             folder = Path(command[-1])
             observed.update(env)
-            self.assertNotIn(secret, (folder/"request.json").read_text(encoding="utf-8"))
+            request = (folder/"request.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, request)
+            self.assertEqual(json.loads(request)["pipeline"], "geometry")
             (folder/"result.png").write_bytes(png("red"))
+            (folder/"projected.png").write_bytes(png("blue"))
+            (folder/"mask.png").write_bytes(png("white"))
             return Mock(poll=lambda: 0, returncode=0)
 
         key = self.shot()
@@ -156,6 +162,107 @@ class StudioTests(unittest.TestCase):
             self.adapter.touch()
             self.assertEqual(self.client.get("/api/config").json()["model_source"], "adapter")
             self.assertEqual(self.client.put("/api/config/model", json={"api_key": "test-session"}).status_code, 409)
+
+    def test_geometry_job_locks_pixels_and_keeps_baseline_direct(self):
+        self.adapter.write_text(
+            "from PIL import Image\n"
+            "def render_view(image, instruction, reference):\n"
+            "    if instruction['method'] == 'direct':\n"
+            "        assert instruction['pipeline'] == 'direct' and reference is None\n"
+            "        return Image.new('RGB', image.size, 'red')\n"
+            "    assert instruction['pipeline'] == 'geometry' and instruction['reference_kind'] == 'mask'\n"
+            "    assert instruction['preset'] == 'left' and '保留门' in instruction['prompt']\n"
+            "    assert reference.mode == 'L' and reference.getextrema() == (0,255)\n"
+            "    image.paste('yellow', (0, 0, *image.size))\n"
+            "    return Image.new('RGB', image.size, 'red')\n",
+            encoding="utf-8")
+        preview = self.client.post("/api/plan", json={"preset": "left", "note": "保留门"}).json()
+        key = self.shot()
+        draft = self.client.get(f"/api/shots/{key}").json()
+        self.assertEqual((draft["pipeline"], draft["prompt"]), (preview["pipeline"], preview["prompt"]))
+        self.assertEqual(preview["pipeline"], "geometry")
+        self.assertEqual(self.client.post(f"/api/shots/{key}/generate").status_code, 202)
+        shot = self.wait(key)
+        self.assertEqual(shot["state"], "succeeded", shot["error"])
+        images = {}
+        for role in ("projected", "mask", "result"):
+            reply = self.client.get(f"/api/assets/{shot[role]}")
+            self.assertEqual(reply.status_code, 200)
+            with Image.open(BytesIO(reply.content)) as img:
+                images[role] = img.copy()
+        expected = Image.composite(Image.new("RGB", images["result"].size, "red"),
+                                   images["projected"], images["mask"])
+        self.assertEqual(images["result"].tobytes(), expected.tobytes())
+        self.assertTrue(all(color in {(0, 0, 0), (0, 0, 255)}
+                            for _, color in images["projected"].getcolors()))
+        direct = self.client.post(f"/api/shots/{key}/baseline").json()
+        outgoing = self.wait(direct["id"])
+        self.assertEqual((outgoing["state"], outgoing["pipeline"], outgoing["parent"]),
+                         ("succeeded", "direct", key), outgoing["error"])
+        self.assertIsNone(outgoing["projected"])
+        self.assertIsNone(outgoing["mask"])
+
+    def test_old_sqlite_history_preserves_guided_and_direct_meaning(self):
+        legacy = self.root / "legacy"
+        legacy.mkdir()
+        with sqlite3.connect(legacy / "studio.sqlite3") as db:
+            db.executescript("""
+                CREATE TABLE shots(
+                    id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES assets(id),
+                    reference TEXT REFERENCES assets(id), preset TEXT NOT NULL, note TEXT NOT NULL,
+                    prompt TEXT NOT NULL, method TEXT NOT NULL, parent TEXT REFERENCES shots(id),
+                    state TEXT NOT NULL, result TEXT REFERENCES assets(id), error TEXT,
+                    provider TEXT, elapsed REAL, created TEXT NOT NULL, review TEXT);
+                INSERT INTO shots(id, source, preset, note, prompt, method, parent, state, created)
+                    VALUES('original', 'asset', 'left', '', 'Plan A', 'guided', NULL, 'draft', '2026-12-01'),
+                          ('baseline', 'asset', 'left', '', 'Plan B', 'direct', 'original', 'draft', '2026-12-01');
+            """)
+        with TestClient(create_app(legacy)) as app:
+            with app.app.state.store.connect() as db:
+                db.execute("INSERT INTO assets VALUES('asset', 'scene.png', 48, 32)")
+            shots = {shot["id"]: shot for shot in app.get("/api/shots").json()}
+        self.assertEqual(shots["original"]["pipeline"], "guided")
+        self.assertEqual(shots["baseline"]["pipeline"], "direct")
+        self.assertIsNone(shots["original"]["projected"])
+        self.assertIsNone(shots["original"]["mask"])
+
+    def test_wanx_native_edit_protocol_and_pipeline_compatibility(self):
+        from studio.provider import WANX_MODEL, wanx_mask_edit
+
+        route = "/api/config/model"
+        settings = {"vendor": "wanx", "model": WANX_MODEL, "api_key": "fixture-wanx"}
+        self.assertEqual(self.client.put(route, json=settings).json()["cloud_vendor"], "wanx")
+        for body in ({"preset": "first"}, {"preset": "right", "reference": self.ref}):
+            shot = self.client.post("/api/shots", json={**body, "source": self.source}).json()
+            self.assertEqual(shot["pipeline"], "guided")
+            reply = self.client.post(f"/api/shots/{shot['id']}/generate")
+            self.assertEqual(reply.status_code, 422, reply.text)
+            self.assertIn("第一人称、自定义机位", reply.json()["detail"])
+            self.assertEqual(self.client.get(f"/api/shots/{shot['id']}").json()["state"], "draft")
+        source = Image.new("RGB", (48, 32), "blue")
+        mask = Image.new("L", source.size)
+        mask.paste(255, (0, 0, 24, 32))
+        with patch.dict(os.environ, {"POV_IMAGE_PROVIDER": "wanx"}), \
+             patch("outpaint.request_json", return_value={"output": {"task_id": "test"}}) as request, \
+             patch("outpaint.poll_result", return_value="https://example.invalid/image.png") as poll, \
+             patch("outpaint.download", return_value=source) as download:
+            wanx_mask_edit(source, mask, "保留门")
+            payload = request.call_args.args[2]
+            self.assertEqual(payload["model"], WANX_MODEL)
+            inputs = payload["input"]
+            self.assertEqual(inputs["function"], "description_edit_with_mask")
+            self.assertIn("保留门", inputs["prompt"])
+            decoded = [Image.open(BytesIO(base64.b64decode(inputs[field].split(",")[1])))
+                       for field in ("base_image_url", "mask_image_url")]
+            self.assertEqual([img.size for img in decoded], [(768, 512), (768, 512)])
+            self.assertEqual(decoded[1].getextrema(), (0, 255))
+            self.assertEqual(request.call_args.kwargs["extra_headers"], {"X-DashScope-Async": "enable"})
+            poll.assert_called_once_with("test")
+            download.assert_called_once()
+            cloud_edit(source, None, "按目标机位修改图片")
+            inputs = request.call_args.args[2]["input"]
+            self.assertEqual(inputs["function"], "description_edit")
+            self.assertNotIn("mask_image_url", inputs)
 
     def test_custom_guide_and_text_reach_both_methods(self):
         self.adapter.write_text(

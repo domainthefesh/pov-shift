@@ -13,7 +13,7 @@ try {
 Push-Location -LiteralPath $projectDir
 try {
     New-Item -ItemType Directory -Force -Path 'build' | Out-Null
-    & $pythonExe -m PyInstaller --onefile --console --noupx --name POV-Shift-Studio --paths . --specpath build --workpath build --distpath build/windows --add-data "$projectDir/frontend/dist;frontend/dist" --collect-submodules uvicorn --collect-data certifi --exclude-module numpy studio/__main__.py
+    & $pythonExe -m PyInstaller --onefile --console --noupx --name POV-Shift-Studio --paths . --specpath build --workpath build --distpath build/windows --add-data "$projectDir/frontend/dist;frontend/dist" --collect-submodules uvicorn --collect-data certifi --exclude-module torch --exclude-module transformers --exclude-module cv2 studio/__main__.py
     if ($LASTEXITCODE -ne 0) { throw 'Studio packaging failed.' }
     New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
     $targetExe = Join-Path $projectDir 'dist\POV-Shift-Studio.exe'

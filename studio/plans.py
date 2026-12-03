@@ -28,10 +28,27 @@ def catalog():
             for p in PRESETS.values()]
 
 
+def build_plan(preset, note, custom=False, method="guided"):
+    if method == "direct":
+        pipeline = "direct"
+    elif preset in {"left", "right"} and not custom:
+        pipeline = "geometry"
+    else:
+        pipeline = "guided"
+    return {"pipeline": pipeline, "prompt": instruction(preset, note, custom, pipeline)}
+
+
 def instruction(preset, note, custom=False, method="guided"):
     if method == "direct":
         target = ("按第一张机位参考图改变第二张原图的视角。" if custom
                   else f"把原图改为{PRESETS[preset].name}视角。")
+    elif method == "geometry":
+        target = (
+            "输入包括黑白蒙版和已经完成机位重投影的场景图。"
+            "只补全蒙版白色的缺失区域，黑色区域已有像素须保持原样。"
+            "延续可见的墙面、地面、透视、材质和光照，保持同一场景。"
+            "维持草稿的相机位置、构图和图像比例，输出完整场景图，不绘制蒙版、示意线或文字。"
+        )
     else:
         target = ("第一张图是机位参考，第二张图是场景原图。参考图只规定构图及镜头朝向。"
                   if custom else "第一张图是俯视机位示意图，第二张图是场景原图。示意图中 OLD 为原机位、NEW 为目标机位、X 为注视目标。")
