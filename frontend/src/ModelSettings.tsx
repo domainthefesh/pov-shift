@@ -97,7 +97,7 @@ export function ModelSettings({ config, connected, checking, retry, close, appli
               <select id="image-model" value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
                 {vendor.models.map((id) => <option key={id} value={id}>{id}</option>)}
               </select>
-              {vendorId === "wanx" && <p>此万相型号支持左右肩蒙版补图。整图编辑、第一人称和自定义机位需选用其他图像编辑模型。</p>}
+              {model === "wanx2.1-imageedit" && <p>万相 2.1 支持左右肩蒙版补图。万相 2.7 支持整图编辑与图文机位参考。</p>}
             </div>
             <div className="model-field">
               <div className="key-label">

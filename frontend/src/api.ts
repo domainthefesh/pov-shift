@@ -21,6 +21,8 @@ export type Config = {
   provider: string | null;
   model_source: "adapter" | "environment" | "session" | null;
   max_mb: number;
+  depth_ready: boolean;
+  legacy_mask: boolean;
 };
 export type State =
   | "draft"
@@ -50,6 +52,7 @@ export type Shot = {
   pipeline?: Pipeline;
   projected?: string | null;
   mask?: string | null;
+  observer?: string | null;
   parent: string | null;
   state: State;
   result: string | null;
@@ -70,7 +73,7 @@ export const pipelineLabels: Record<Pipeline, string> = {
 };
 
 export const pipelineDescriptions: Record<Pipeline, string> = {
-  whole_frame: "用投影底图定构图，用原图保留场景外观，交给图像模型统一编辑。",
+  whole_frame: "从原图估算逐像素深度，按目标机位重投影；由所选图像模型参考底图和原图统一编辑。",
   geometry: "按目标机位重投影，再让图像模型补全蒙版标出的区域。",
   guided: "将原图、机位参考和文字指令交给图像模型编辑。",
   direct: "用简短文字描述目标机位，保留用户补充。",
@@ -109,6 +112,19 @@ export async function api<T>(
   }
   return r.json() as Promise<T>;
 }
+export async function projectionPreview(source: string, preset: "left" | "right") {
+  const response = await fetch("/api/projections", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source, preset }),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(typeof data.detail === "string" ? data.detail : "机位预览失败，请稍后重试。");
+  }
+  return URL.createObjectURL(await response.blob());
+}
+
 export async function upload(file: File) {
   if (file.size > 16 * 1024 * 1024) throw new Error("图片超过 16 MB。");
   const f = new FormData();

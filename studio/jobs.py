@@ -56,6 +56,8 @@ class Jobs:
                     folder = Path(tmp)
                     args = {field: shot[field] for field in ("preset", "method", "note", "prompt", "pipeline")}
                     args["model_source"] = model_source
+                    if model_source == "environment":
+                        env["POV_IMAGE_MODEL"] = shot["provider"]
                     args["source_path"] = str(self.store.path(shot["source"]))
                     args["reference_path"] = str(self.store.path(shot["reference"])) if shot["reference"] else None
                     (folder/"request.json").write_text(json.dumps(args), encoding="utf-8")
@@ -85,6 +87,9 @@ class Jobs:
                     if shot["pipeline"] in PROJECTION_PIPELINES:
                         paths.update({role: (folder / f"{role}.png", f"{stem}-{role}.png")
                                       for role in ("projected", "mask")})
+                        observer = folder / "observer.png"
+                        if observer.is_file():
+                            paths["observer"] = (observer, f"{stem}-observer.png")
                     saving = asyncio.create_task(asyncio.to_thread(
                         self.store.accept_outputs, paths, independent_result=shot["pipeline"] == "whole_frame",
                     ))
@@ -104,7 +109,7 @@ class Jobs:
             state, error = "failed", str(exc)[:800]
         finally:
             with self.store.connect() as db:
-                db.execute("""UPDATE shots SET state=?,result=?,projected=?,mask=?,error=?,elapsed=?
+                db.execute("""UPDATE shots SET state=?,result=?,projected=?,mask=?,observer=?,error=?,elapsed=?
                               WHERE id=?""",
                            (state, outputs.get("result"), outputs.get("projected"), outputs.get("mask"),
-                            error, round(monotonic()-start, 2), key))
+                            outputs.get("observer"), error, round(monotonic()-start, 2), key))

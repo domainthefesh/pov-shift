@@ -10,7 +10,8 @@ from urllib.request import ProxyHandler, build_opener
 def studio_ready(url, timeout=.5):
     try:
         with build_opener(ProxyHandler({})).open(url + "api/config", timeout=timeout) as response:
-            return json.load(response).get("service") == "pov-shift-studio"
+            config = json.load(response)
+            return config.get("service") == "pov-shift-studio" and "depth_ready" in config
     except (ValueError, OSError):
         return False
 

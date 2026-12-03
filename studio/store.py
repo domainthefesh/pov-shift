@@ -33,14 +33,15 @@ class Store:
                     state TEXT NOT NULL, result TEXT REFERENCES assets(id), error TEXT,
                     provider TEXT, elapsed REAL, created TEXT NOT NULL, review TEXT,
                     pipeline TEXT NOT NULL DEFAULT 'guided',
-                    projected TEXT REFERENCES assets(id), mask TEXT REFERENCES assets(id));
+                    projected TEXT REFERENCES assets(id), mask TEXT REFERENCES assets(id),
+                    observer TEXT REFERENCES assets(id));
                 CREATE INDEX IF NOT EXISTS shot_parent ON shots(parent);
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(shots)")}
             if "pipeline" not in columns:
                 db.execute("ALTER TABLE shots ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'guided'")
             db.execute("UPDATE shots SET pipeline='direct' WHERE method='direct' AND pipeline='guided'")
-            for name in ("projected", "mask"):
+            for name in ("projected", "mask", "observer"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE shots ADD COLUMN {name} TEXT REFERENCES assets(id)")
             db.execute("UPDATE shots SET state='failed', error='服务曾重启，请重试。' WHERE state IN ('running','queued')")

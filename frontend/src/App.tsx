@@ -41,6 +41,8 @@ export default function App() {
     cloud_vendor: null,
     vendors: {},
     max_mb: 16,
+    depth_ready: false,
+    legacy_mask: false,
   });
   const [shots, setShots] = useState<Shot[]>([]),
     [ready, setReady] = useState(false);
