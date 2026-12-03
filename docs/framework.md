@@ -6,10 +6,10 @@
 
 | 机位 | 执行方式 | 可查看内容 |
 | --- | --- | --- |
-| 左肩后方、右肩后方 | 程序按预设重投影原图，生成缺区蒙版，调用图像模型补全，再按蒙版合成 | 原图、左右对比、几何底图、待补蒙版和最终成片 |
+| 左肩后方、右肩后方 | 程序按预设重投影原图，模型参考投影底图的空间布局与原图外观统一编辑画面 | 原图、左右对比、几何底图、投影缺区和最终成片 |
 | 第一人称、自定义机位图 | 模型参考机位图和原图，按指令编辑成片。自定义机位图由用户上传 | 原图、左右对比和最终成片 |
 
-几何模式将左右肩映射为横移、抬升、后退、偏航与焦距。程序根据相对深度重新投影像素，目标像素位置发生重叠时保留近处像素，将缺失位置标为白色。图像模型生成缺区内容，后端按二值蒙版合成，逐像素保留黑色区域的底图。成片支持下载 PNG。
+几何引导将左右肩映射为横移、抬升、后退、偏航与焦距。程序根据相对深度重新投影像素，目标像素位置发生重叠时保留近处像素，将没有原始样本的位置标为白色，供检查投影。图像模型参考底图构图和原图外观，统一编辑同一画面。工作台保存整幅返图，支持下载 PNG。
 
 ## 如何启动
 
@@ -35,8 +35,8 @@ cd ..
 
 | 服务入口 | 左右越肩 | 第一人称与自定义 |
 | --- | --- | --- |
-| 阿里云百炼（万相） | 万相图像编辑接收重投影底图、原生缺区蒙版与补全指令，可另做直接提示对照 | 可先保存镜头方案，生成时切换到其他图像服务 |
-| 阿里云百炼（千问）、OpenAI、Google Gemini | 图像编辑接口接收蒙版、几何底图与编辑指令，程序按蒙版合成成片 | 模型接收机位参考图、原图与编辑指令 |
+| 阿里云百炼（万相） | 旧型号兼容蒙版补图。万相接收重投影底图、原生缺区蒙版与补全指令，可另做直接提示对照 | 可先保存镜头方案，生成时切换到其他图像服务 |
+| 阿里云百炼（千问）、OpenAI、Google Gemini | 图像编辑接口接收几何底图、原图与编辑指令，由模型统一编辑整张画面 | 模型接收机位参考图、原图与编辑指令 |
 
 阿里云百炼使用华北 2（北京）地域的密钥。万相使用 **wanx2.1-imageedit**。 [万相图像编辑](https://help.aliyun.com/zh/model-studio/wanx-image-edit-api-reference) · [千问图像编辑](https://help.aliyun.com/zh/model-studio/qwen-image-edit-api) · [OpenAI 图像编辑](https://developers.openai.com/api/docs/guides/image-generation) · [Gemini 图像编辑](https://ai.google.dev/gemini-api/docs/image-generation)
 
@@ -46,13 +46,13 @@ cd ..
 
 在仓库根目录或便携版 EXE 旁放置可信的 **pov_shift_model.py**，或用 **POV_STUDIO_ADAPTER** 指定绝对路径。实现 **render_view(image, instruction, reference)**，成功时返回 PIL Image，失败时抛出可读异常。
 
-| 参数 | 左右肩几何模式 | 参考图或直接提示模式 |
+| 生成方式 | image | reference 与 reference_kind |
 | --- | --- | --- |
-| image | 已重投影的 RGB 底图 | 原图 |
-| instruction | 任务字典，含 pipeline、prompt、note、method、preset 及 reference_kind | 同左。自定义机位时 preset 为空 |
-| reference | 黑白缺区蒙版，类型为 mask | 内置或自定义机位参考，或者 None |
+| 几何引导整图编辑 `whole_frame` | 原图 | 重投影底图 `projection` |
+| 左右肩蒙版补图 `geometry` | 重投影底图 | 黑白缺区蒙版 `mask` |
+| 机位引导或直接提示 | 原图 | 内置或自定义机位参考，或者 `None` |
 
-适配器在独立进程中运行。几何模式下工作台校验适配器返回的画幅并按蒙版合成。每个服务最多同时运行两项任务，支持取消、超时与重试。
+`instruction` 包含 `pipeline`、`prompt`、`note`、`method`、`preset` 及 `reference_kind`。自定义机位时 `preset` 为空。适配器在独立进程中运行。整图编辑保存完整返图，蒙版补图校验返图画幅并按蒙版合成。每个服务最多同时运行两项任务，支持取消、超时与重试。
 
 ## 直接提示对照与评估
 
@@ -70,7 +70,7 @@ cd ..
 | outpaint.py、studio/provider.py | 万相异步调用、多服务商接口、团队适配器 |
 | studio/api.py、studio/jobs.py、studio/store.py | 资源 API、后台任务、PNG 文件及 SQLite 持久化 |
 
-/api/plan 返回指令 prompt 和生成方式 pipeline。/api/shots/{id}/generate 返回 202 并在后台执行。任务成功时，镜头记录的 result 指向成片。几何任务另有 projected 与 mask。三项图像都通过 /api/assets/{key} 读取。完整接口契约见本地服务的 **/api/docs**。
+`/api/plan` 返回指令 `prompt` 和生成方式 `pipeline`。创建与预览左右肩镜头时可提交 `masked_fill: true` 选择兼容蒙版补图，默认使用 `whole_frame`。`/api/shots/{id}/generate` 返回 202 并在后台执行。任务成功时，镜头记录的 `result` 指向成片。左右肩几何引导或蒙版补图任务另有 `projected` 与 `mask`，后两项的尺寸一致。图像通过 `/api/assets/{key}` 读取。完整接口契约见本地服务的 **/api/docs**。
 
 ### 测试与打包
 

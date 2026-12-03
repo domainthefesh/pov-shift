@@ -108,40 +108,71 @@ test("upload, custom references, navigation during generation, review and persis
   ).toHaveLength(2);
   expect(errors).toEqual([]);
 });
-test("shoulder conversion exposes the reprojection and mask separately from the model result", async ({
+test("shoulder selection changes the projected input and first person uses the eye-level guide", async ({
   page,
   request,
 }) => {
-  const bytes = await (await request.get("/api/presets/right/guide.png")).body();
+  const guide = await request.get("/api/presets/right/guide.png");
   await page.goto("/");
   await page.getByLabel("选择原图", { exact: true }).setInputFiles({
-    name: "geometry-scene.png",
+    name: "shoulder-scene.png",
     mimeType: "image/png",
-    buffer: bytes,
+    buffer: await guide.body(),
   });
-  await expect(page.locator(".pipeline-summary")).toContainText("几何重投影 + 补图");
-  await page.getByRole("button", { name: "生成新视角" }).click();
-  await expect(page.getByRole("link", { name: "下载 PNG" })).toBeVisible();
+  const generate = page.getByRole("button", { name: "生成新视角" });
   const result = page.getByRole("img", { name: "生成的新视角" });
+  const projectionToggle = page.getByRole("button", { name: "几何底图", exact: true });
+  const projection = page.getByRole("img", { name: "几何重投影底图" });
+  const maskToggle = page.getByRole("button", { name: "投影缺区", exact: true });
+
+  await expect(page.locator(".pipeline-summary")).toContainText("几何引导 · 整图编辑");
+  await generate.click();
+  await expect(page.getByRole("link", { name: "下载 PNG" })).toBeVisible();
+  await expect.poll(() => result.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(647);
   const resultSrc = await result.getAttribute("src");
-  await page.getByRole("button", { name: "几何底图", exact: true }).click();
-  const projected = page.getByRole("img", { name: "几何重投影底图" });
-  await expect(projected).toBeVisible();
-  const projectedSrc = await projected.getAttribute("src");
-  expect(projectedSrc).not.toBe(resultSrc);
-  await page.getByRole("button", { name: "待补蒙版", exact: true }).click();
-  const mask = page.getByRole("img", { name: "待补区域蒙版" });
+  await projectionToggle.click();
+  await expect(projection).toBeVisible();
+  const rightSrc = (await projection.getAttribute("src"))!;
+  expect(rightSrc).not.toBe(resultSrc);
+
+  await maskToggle.click();
+  const mask = page.getByRole("img", { name: "投影缺区蒙版" });
   await expect(mask).toBeVisible();
   const maskSrc = await mask.getAttribute("src");
-  expect(maskSrc).not.toBe(projectedSrc);
+  expect(maskSrc).not.toBe(rightSrc);
   expect(maskSrc).not.toBe(resultSrc);
-  for (const url of [resultSrc, projectedSrc, maskSrc]) {
+  for (const url of [resultSrc, rightSrc, maskSrc]) {
     expect((await request.get(url!)).headers()["content-type"]).toContain("image/png");
   }
   await page.getByRole("button", { name: "结果", exact: true }).click();
   await expect(result).toHaveAttribute("src", resultSrc!);
+
+  await page.getByRole("button", { name: "左肩后方", exact: true }).click();
+  await generate.click();
+  await expect(projectionToggle).toBeVisible();
+  await projectionToggle.click();
+  const leftSrc = (await projection.getAttribute("src"))!;
+  expect(leftSrc).not.toBe(rightSrc);
+  expect((await (await request.get(leftSrc)).body()).equals(await (await request.get(rightSrc)).body())).toBe(false);
+
+  await page.getByRole("button", { name: "第一人称", exact: true }).click();
+  await expect(page.locator(".pipeline-summary")).toContainText("机位引导");
+  await page.getByRole("button", { name: "本次模型指令" }).click();
+  await expect(page.locator(".prompt-body")).toContainText("眼位");
+  await generate.click();
+  await expect(result).toBeVisible();
+  await expect(projectionToggle).toHaveCount(0);
+
   await page.getByRole("link", { name: "镜头记录", exact: true }).click();
-  await expect(page.getByRole("button", { name: /geometry-scene.png/ })).toContainText("几何重投影 + 补图");
+  const history = page.getByRole("button", { name: /shoulder-scene.png/ });
+  await expect(history.filter({ hasText: "几何引导 · 整图编辑" })).toHaveCount(2);
+  await expect(history.filter({ hasText: "机位引导" })).toHaveCount(1);
+
+  await history.filter({ hasText: "几何引导 · 整图编辑" }).first().click();
+  await page.getByRole("button", { name: "进入评估" }).click();
+  await page.getByRole("button", { name: "生成直接提示对照" }).click();
+  await expect(page.locator(".lens-frame")).toHaveCount(3);
+  await expect(page.getByRole("option", { name: "整图编辑更符合", exact: true })).toHaveAttribute("value", "引导更符合");
 });
 
 test("Wanx selection supports shoulder geometry and explains modes requiring another model", async ({ page }) => {
@@ -165,6 +196,12 @@ test("Wanx selection supports shoulder geometry and explains modes requiring ano
     });
     const generate = page.getByRole("button", { name: "生成新视角" });
     await expect(generate).toBeEnabled();
+    await expect(page.locator(".pipeline-summary")).toContainText("当前万相使用蒙版补图");
+    const drafted = page.waitForResponse((response) =>
+      response.url().endsWith("/api/shots") && response.request().method() === "POST"
+    );
+    await page.getByRole("button", { name: "保存镜头方案", exact: true }).click();
+    expect((await (await drafted).json()).pipeline).toBe("geometry");
     await page.getByRole("button", { name: "第一人称", exact: true }).click();
     await expect(generate).toBeDisabled();
     await expect(page.getByRole("button", { name: "更换模型", exact: true })).toBeVisible();

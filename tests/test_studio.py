@@ -42,8 +42,11 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(r.status_code,201)
         return r.json()["id"]
 
-    def shot(self, ref=None):
-        r = self.client.post("/api/shots",json={"source":self.source,"reference":ref,"preset":"left","note":"保留门"})
+    def shot(self, ref=None, *, preset="left", masked_fill=False):
+        r = self.client.post("/api/shots", json={
+            "source": self.source, "reference": ref, "preset": preset,
+            "note": "保留门", "masked_fill": masked_fill,
+        })
         self.assertEqual(r.status_code,201)
         return r.json()["id"]
 
@@ -90,7 +93,7 @@ class StudioTests(unittest.TestCase):
             observed.update(env)
             request = (folder/"request.json").read_text(encoding="utf-8")
             self.assertNotIn(secret, request)
-            self.assertEqual(json.loads(request)["pipeline"], "geometry")
+            self.assertEqual(json.loads(request)["pipeline"], "whole_frame")
             (folder/"result.png").write_bytes(png("red"))
             (folder/"projected.png").write_bytes(png("blue"))
             (folder/"mask.png").write_bytes(png("white"))
@@ -163,6 +166,56 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/config").json()["model_source"], "adapter")
             self.assertEqual(self.client.put("/api/config/model", json={"api_key": "test-session"}).status_code, 409)
 
+    def test_whole_frame_shots_pass_original_and_directional_projection(self):
+        self.adapter.write_text(
+            "from PIL import Image\n"
+            "def render_view(image, instruction, reference):\n"
+            "    assert instruction['pipeline'] == 'whole_frame'\n"
+            "    assert instruction['reference_kind'] == 'projection'\n"
+            "    assert image.getpixel((0, 0)) == (0, 0, 255)\n"
+            "    assert reference.mode == 'RGB' and reference.tobytes() != image.tobytes()\n"
+            "    name = {'left':'左肩后方', 'right':'右肩后方'}[instruction['preset']]\n"
+            "    assert name in instruction['prompt'] and '保留门' in instruction['prompt']\n"
+            "    reference.paste('yellow', (0, 0, *reference.size))\n"
+            "    return Image.new('RGB', (80, 52), 'red')\n",
+            encoding="utf-8",
+        )
+        projections = {}
+        for preset in ("left", "right"):
+            with self.subTest(preset=preset):
+                preview = self.client.post("/api/plan", json={"preset": preset, "note": "保留门"}).json()
+                key = self.shot(preset=preset)
+                draft = self.client.get(f"/api/shots/{key}").json()
+                self.assertEqual((draft["pipeline"], draft["prompt"]), (preview["pipeline"], preview["prompt"]))
+                self.assertEqual(draft["pipeline"], "whole_frame")
+                self.assertEqual(self.client.post(f"/api/shots/{key}/generate").status_code, 202)
+                shot = self.wait(key)
+                self.assertEqual(shot["state"], "succeeded", shot["error"])
+                images = {}
+                for role in ("projected", "mask", "result"):
+                    reply = self.client.get(f"/api/assets/{shot[role]}")
+                    self.assertEqual(reply.status_code, 200)
+                    with Image.open(BytesIO(reply.content)) as image:
+                        images[role] = image.copy()
+                projections[preset] = images["projected"].tobytes()
+                self.assertEqual(images["projected"].size, images["mask"].size)
+                self.assertEqual(images["mask"].getextrema(), (0, 255))
+                self.assertTrue(all(color in {(0, 0, 0), (0, 0, 255)}
+                                    for _, color in images["projected"].getcolors()))
+                self.assertEqual(images["result"].size, (80, 52))
+                self.assertEqual(images["result"].getcolors(), [(80 * 52, (255, 0, 0))])
+        self.assertEqual(set(projections), {"left", "right"})
+        self.assertNotEqual(projections["left"], projections["right"])
+
+    def test_masked_fill_requires_a_builtin_shoulder_preset(self):
+        for body in ({"preset": "first"}, {"preset": "right", "reference": self.ref}):
+            options = {**body, "masked_fill": True}
+            self.assertEqual(self.client.post("/api/plan", json=options).status_code, 422)
+            self.assertEqual(self.client.post("/api/shots", json={**options, "source": self.source}).status_code, 422)
+        guided = self.client.post("/api/plan", json={"preset": "first"}).json()
+        self.assertEqual(guided["pipeline"], "guided")
+        self.assertIn("主要人物的眼位", guided["prompt"])
+
     def test_geometry_job_locks_pixels_and_keeps_baseline_direct(self):
         self.adapter.write_text(
             "from PIL import Image\n"
@@ -176,8 +229,10 @@ class StudioTests(unittest.TestCase):
             "    image.paste('yellow', (0, 0, *image.size))\n"
             "    return Image.new('RGB', image.size, 'red')\n",
             encoding="utf-8")
-        preview = self.client.post("/api/plan", json={"preset": "left", "note": "保留门"}).json()
-        key = self.shot()
+        preview = self.client.post("/api/plan", json={
+            "preset": "left", "note": "保留门", "masked_fill": True,
+        }).json()
+        key = self.shot(masked_fill=True)
         draft = self.client.get(f"/api/shots/{key}").json()
         self.assertEqual((draft["pipeline"], draft["prompt"]), (preview["pipeline"], preview["prompt"]))
         self.assertEqual(preview["pipeline"], "geometry")
@@ -239,6 +294,12 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(reply.status_code, 422, reply.text)
             self.assertIn("第一人称、自定义机位", reply.json()["detail"])
             self.assertEqual(self.client.get(f"/api/shots/{shot['id']}").json()["state"], "draft")
+        default_shot = self.shot(preset="right")
+        reply = self.client.post(f"/api/shots/{default_shot}/generate")
+        self.assertEqual(reply.status_code, 422)
+        self.assertIn("整图编辑", reply.json()["detail"])
+        legacy_shot = self.shot(preset="right", masked_fill=True)
+        self.assertEqual(self.client.get(f"/api/shots/{legacy_shot}").json()["pipeline"], "geometry")
         source = Image.new("RGB", (48, 32), "blue")
         mask = Image.new("L", source.size)
         mask.paste(255, (0, 0, 24, 32))

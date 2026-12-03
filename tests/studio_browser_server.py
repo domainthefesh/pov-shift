@@ -23,6 +23,10 @@ if __name__ == "__main__":
             "    if instruction.get('pipeline') == 'geometry':\n"
             "        assert instruction['reference_kind'] == 'mask' and reference.mode == 'L'\n"
             "        assert reference.size == image.size and reference.getextrema() == (0, 255)\n"
+            "    elif instruction['pipeline'] == 'whole_frame':\n"
+            "        assert instruction['reference_kind'] == 'projection' and reference.mode == 'RGB'\n"
+            "        assert reference.size == image.size and reference.tobytes() != image.convert('RGB').tobytes()\n"
+            "        return Image.new('RGB', (image.width + 7, image.height + 3), 'green')\n"
             "    elif instruction['method'] == 'guided':\n"
             "        assert reference is not None\n"
             "    return Image.new('RGB', image.size, 'green' if instruction['method']=='guided' else 'gray')\n",

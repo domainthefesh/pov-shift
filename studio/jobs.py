@@ -7,6 +7,7 @@ import sys
 import tempfile
 from time import monotonic
 
+from .plans import PROJECTION_PIPELINES
 from .provider import app_root, model_status, validate_pipeline
 
 
@@ -81,10 +82,12 @@ class Jobs:
                         raise ValueError(err.read_text(encoding="utf-8") if err.exists() else "模型进程异常退出。")
                     stem = f"pov-{key[:8]}"
                     paths = {"result": (folder / "result.png", f"{stem}.png")}
-                    if shot["pipeline"] == "geometry":
+                    if shot["pipeline"] in PROJECTION_PIPELINES:
                         paths.update({role: (folder / f"{role}.png", f"{stem}-{role}.png")
                                       for role in ("projected", "mask")})
-                    saving = asyncio.create_task(asyncio.to_thread(self.store.accept_outputs, paths))
+                    saving = asyncio.create_task(asyncio.to_thread(
+                        self.store.accept_outputs, paths, independent_result=shot["pipeline"] == "whole_frame",
+                    ))
                     try:
                         outputs = await asyncio.shield(saving)
                     except asyncio.CancelledError:

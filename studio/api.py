@@ -27,6 +27,7 @@ class Plan(BaseModel):
     preset: Literal["right", "left", "first"] = "right"
     note: str = Field(default="", max_length=800)
     reference: str | None = None
+    masked_fill: bool = False
 
 
 class NewShot(Plan):
@@ -144,11 +145,11 @@ def create_app(data=None, web=None):
     def plan(p: Plan):
         if p.reference:
             store().asset(p.reference)
-        return build_plan(p.preset, p.note, bool(p.reference))
+        return build_plan(p.preset, p.note, bool(p.reference), masked_fill=p.masked_fill)
 
     @app.post("/api/shots", status_code=201)
     def make(p: NewShot):
-        plan = build_plan(p.preset, p.note, bool(p.reference))
+        plan = build_plan(p.preset, p.note, bool(p.reference), masked_fill=p.masked_fill)
         return view(store().create(p.source, p.reference, p.preset, p.note, **plan))
 
     @app.get("/api/shots")

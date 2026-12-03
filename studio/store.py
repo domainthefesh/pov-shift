@@ -89,7 +89,7 @@ class Store:
     def path(self, key):
         return self.files / f"{key}.png"
 
-    def accept_outputs(self, outputs):
+    def accept_outputs(self, outputs, *, independent_result=False):
         """Store all PNGs from a worker as a group at full resolution."""
         keys = {}
         size = None
@@ -97,13 +97,16 @@ class Store:
             with self.connect() as db:
                 for role, (path, name) in outputs.items():
                     with Image.open(path) as image:
-                        if (image.format != "PNG" or image.width * image.height > MAX_PIXELS or
-                                (size is not None and image.size != size)):
-                            raise ValueError("模型成片和几何中间图必须是尺寸一致的 PNG。")
-                        size = image.size
+                        image_size = image.size
+                        if image.format != "PNG" or image.width * image.height > MAX_PIXELS:
+                            raise ValueError("模型输出必须是符合尺寸限制的 PNG。")
+                        if role != "result" or not independent_result:
+                            if size is not None and image_size != size:
+                                raise ValueError("几何中间图与需要拼接的模型成片必须尺寸一致。")
+                            size = image_size
                     key = keys[role] = uuid4().hex
                     shutil.copyfile(path, self.path(key))
-                    db.execute("INSERT INTO assets VALUES(?,?,?,?)", (key, name, *size))
+                    db.execute("INSERT INTO assets VALUES(?,?,?,?)", (key, name, *image_size))
         except Exception:
             for key in keys.values():
                 self.path(key).unlink(missing_ok=True)

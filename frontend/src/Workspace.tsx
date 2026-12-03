@@ -22,6 +22,7 @@ import {
   busy,
   img,
   errorText,
+  pipelineDescriptions,
   pipelineLabels,
   pipelineOf,
   states,
@@ -121,10 +122,14 @@ export function Workspace({
   const active = shots.find((s) => s.id === id);
   const locked = working || busy(active);
   const reusable = active && ["draft", "failed", "cancelled"].includes(active.state);
-  const formPipeline = custom || preset === "first" ? "guided" : "geometry";
+  const wanx = config.cloud_vendor === "wanx";
+  const usesReferenceGuide = custom || preset === "first";
+  const maskedFill = wanx && !usesReferenceGuide;
+  const formPipeline = usesReferenceGuide ? "guided" : maskedFill ? "geometry" : "whole_frame";
   const nextPipeline = reusable ? pipelineOf(active) : formPipeline;
   const currentPipeline = active ? pipelineOf(active) : (plan?.pipeline ?? formPipeline);
-  const unsupported = config.cloud_vendor === "wanx" && nextPipeline === "guided";
+  const unsupported = wanx && nextPipeline !== "geometry";
+  const canStartNewPlan = reusable && nextPipeline !== formPipeline;
   const projected = active?.projected;
   const mask = active?.mask;
   const hydrate = (s: Shot | null) => {
@@ -165,6 +170,7 @@ export function Workspace({
         preset,
         note,
         reference: custom ? reference?.id : null,
+        masked_fill: maskedFill,
       })
         .then((x) => {
           if (!dead) setPlan(x);
@@ -177,7 +183,7 @@ export function Workspace({
       dead = true;
       clearTimeout(t);
     };
-  }, [preset, note, custom, reference?.id]);
+  }, [preset, note, custom, reference?.id, maskedFill]);
   useEffect(() => {
     if (!large) return;
     const fn = (e: KeyboardEvent) => {
@@ -217,6 +223,7 @@ export function Workspace({
           reference: custom ? reference?.id : null,
           preset,
           note,
+          masked_fill: maskedFill,
         });
         setId(shot.id);
       }
@@ -267,9 +274,11 @@ export function Workspace({
           <LoaderCircle className={busy(active) ? "spin" : ""} />
           <strong>
             {busy(active)
-              ? currentPipeline === "geometry"
-                ? "正在重投影和补图"
-                : "模型正在生成视角"
+              ? currentPipeline === "whole_frame"
+                ? "正在重投影并统一编辑画面"
+                : currentPipeline === "geometry"
+                  ? "正在重投影和补图"
+                  : "模型正在生成视角"
               : active?.state === "failed"
                 ? "生成失败"
                 : "等待结果"}
@@ -281,7 +290,7 @@ export function Workspace({
       view === "projected" && projected
         ? { id: projected, alt: "几何重投影底图" }
         : view === "mask" && mask
-          ? { id: mask, alt: "待补区域蒙版" }
+          ? { id: mask, alt: "投影缺区蒙版" }
           : view === "result" && active?.result
             ? { id: active.result, alt: "生成的新视角" }
             : { id: source.id, alt: "输入的原始场景" };
@@ -373,12 +382,16 @@ export function Workspace({
                       aria-pressed={view === "mask"}
                       onClick={() => setView("mask")}
                     >
-                      待补蒙版
+                      {currentPipeline === "whole_frame" ? "投影缺区" : "待补蒙版"}
                     </button>
                   )}
                 </div>
                 {view === "mask" && (
-                  <span className="hint">白色区域交给模型补图，黑色区域保留底图。</span>
+                  <span className="hint">
+                    {currentPipeline === "whole_frame"
+                      ? "白色标出投影缺区，最终画面由模型统一编辑。"
+                      : "白色区域交给模型补图，黑色区域保留底图。"}
+                  </span>
                 )}
               </div>
             )}
@@ -425,7 +438,9 @@ export function Workspace({
                     ? "选择自定义机位图后，将在这里显示对应的模型指令。"
                     : (active?.prompt ?? plan?.prompt ?? (planError ? "暂时无法读取模型指令。" : ""))}
                 </p>
-                {currentPipeline === "geometry" ? (
+                {currentPipeline === "whole_frame" ? (
+                  <small>模型输入 · 几何底图 + 场景原图 + 文字指令</small>
+                ) : currentPipeline === "geometry" ? (
                   <small>补图输入 · 几何底图 + 待补蒙版 + 文字指令</small>
                 ) : (
                   <small>
@@ -560,11 +575,10 @@ export function Workspace({
             )}
             <p className="pipeline-summary">
               <strong>{pipelineLabels[nextPipeline]}</strong>
-              <span>
-                {nextPipeline === "geometry"
-                  ? "先按新机位重投影，再用大模型补全空缺。"
-                  : "将原图、机位参考和文字指令交给大模型编辑。"}
-              </span>
+              <span>{pipelineDescriptions[nextPipeline]}</span>
+              {maskedFill && nextPipeline === "geometry" && (
+                <span>当前万相使用蒙版补图。整图编辑请更换模型。</span>
+              )}
             </p>
             <label className="field" htmlFor="direction">
               补充说明 <small>选填</small>
@@ -578,7 +592,9 @@ export function Workspace({
                 dirty();
                 setNote(e.target.value);
               }}
-              placeholder="例如：保留画面左侧的门，镜头仍朝向窗户。"
+              placeholder={preset === "first" && !custom
+                ? "例如：从穿蓝衣的人的眼位看向窗户。"
+                : "例如：保留画面左边的门，镜头仍朝向窗户。"}
             />
             <button
               className="primary generate"
@@ -603,10 +619,7 @@ export function Workspace({
             </button>
             {unsupported && (
               <small className="hint" id="pipeline-compatibility">
-                当前万相补图支持几何重投影。
-                {reusable && formPipeline === "geometry"
-                  ? "请新建左肩或右肩镜头，或"
-                  : "请选择内置左肩或右肩机位，或"}
+                当前万相只支持左右肩的蒙版补图。此镜头需要
                 <button
                   type="button"
                   className="configure-link"
@@ -615,6 +628,13 @@ export function Workspace({
                 >
                   更换模型
                 </button>。
+              </small>
+            )}
+            {canStartNewPlan && (
+              <small className="hint">
+                <button type="button" className="configure-link" disabled={locked} onClick={dirty}>
+                  切换到当前生成方式
+                </button>
               </small>
             )}
             {!config.provider && (

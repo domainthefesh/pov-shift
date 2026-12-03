@@ -10,7 +10,7 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, SecretStr, model_validator
 
-from .plans import guide_image
+from .plans import PROJECTION_PIPELINES, guide_image
 
 
 DEFAULT_MODEL = "qwen-image-2.0"
@@ -71,6 +71,8 @@ def validate_pipeline(vendor, model, pipeline, custom):
         return
     if model != WANX_MODEL:
         raise ValueError(f"万相编辑仅支持模型 {WANX_MODEL}。")
+    if pipeline == "whole_frame":
+        raise ValueError("万相旧版仅支持蒙版补全。整图编辑请选择千问、OpenAI 或 Gemini。")
     if pipeline == "guided" or custom:
         raise ValueError("万相支持左右越肩的几何补全。第一人称、自定义机位和旧版参考图任务请选择千问、OpenAI 或 Gemini。")
 
@@ -209,18 +211,23 @@ def checked_image(output):
     return output
 
 
-def geometry_edit(directory, source, args, use_adapter):
+def edit_from_projection(directory, source, args, use_adapter):
     from .geometry import merge, project
 
     projected, mask = project(source.convert("RGB"), args["preset"])
-    args["reference_kind"] = "mask"
-    if use_adapter:
-        filled = adapter_edit(projected.copy(), args, mask.copy())
-    elif os.getenv("POV_IMAGE_PROVIDER") == "wanx":
-        filled = wanx_mask_edit(projected, mask, args["prompt"])
+    if args["pipeline"] == "whole_frame":
+        args["reference_kind"] = "projection"
+        output = (adapter_edit(source, args, projected.copy()) if use_adapter
+                  else cloud_edit(source, projected, args["prompt"]))
     else:
-        filled = cloud_edit(projected, mask, args["prompt"])
-    output = merge(projected, mask, checked_image(filled))
+        args["reference_kind"] = "mask"
+        if use_adapter:
+            filled = adapter_edit(projected.copy(), args, mask.copy())
+        elif os.getenv("POV_IMAGE_PROVIDER") == "wanx":
+            filled = wanx_mask_edit(projected, mask, args["prompt"])
+        else:
+            filled = cloud_edit(projected, mask, args["prompt"])
+        output = merge(projected, mask, checked_image(filled))
     projected.save(directory / "projected.png", "PNG")
     mask.save(directory / "mask.png", "PNG")
     return output
@@ -233,8 +240,8 @@ def worker(directory):
             source = img.copy()
         ref_path = args.pop("reference_path")
         use_adapter = args.pop("model_source") == "adapter"
-        if args["pipeline"] == "geometry":
-            output = geometry_edit(directory, source, args, use_adapter)
+        if args["pipeline"] in PROJECTION_PIPELINES:
+            output = edit_from_projection(directory, source, args, use_adapter)
         else:
             args["reference_kind"] = "custom" if ref_path else ("preset" if args["method"] == "guided" else "none")
             guide = None

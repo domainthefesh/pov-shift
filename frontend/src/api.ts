@@ -1,5 +1,5 @@
 export type Camera = "right" | "left" | "first";
-export type Pipeline = "geometry" | "guided" | "direct";
+export type Pipeline = "whole_frame" | "geometry" | "guided" | "direct";
 export type Asset = {
   id: string;
   name: string;
@@ -63,9 +63,17 @@ export type Shot = {
 export const pipelineOf = (shot: Shot): Pipeline => shot.pipeline ?? shot.method;
 
 export const pipelineLabels: Record<Pipeline, string> = {
-  geometry: "几何重投影 + 补图",
+  whole_frame: "几何引导 · 整图编辑",
+  geometry: "几何重投影 + 蒙版补图",
   guided: "机位引导",
   direct: "直接提示",
+};
+
+export const pipelineDescriptions: Record<Pipeline, string> = {
+  whole_frame: "用投影底图定构图，用原图保留场景外观，交给图像模型统一编辑。",
+  geometry: "按目标机位重投影，再让图像模型补全蒙版标出的区域。",
+  guided: "将原图、机位参考和文字指令交给图像模型编辑。",
+  direct: "用简短文字描述目标机位，保留用户补充。",
 };
 
 export const states: Record<State, string> = {
